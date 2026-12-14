@@ -1,0 +1,23 @@
+{
+  "binarySource": "auto",
+  "codexBin": "",
+  "defaultWorker": null,
+  "defaultBackend": "app-server",
+  "defaultModel": "inherit",
+  "defaultEffort": "inherit",
+  "defaultWriteSandbox": "inherit",
+  "timeoutSeconds": 3600,
+  "hostVerifyTimeoutSeconds": null,
+  "idleTimeoutSeconds": 0,
+  "maxBriefChars": 6000,
+  "maxRepeatFail": 4,
+  "postTurnGraceSeconds": 20,
+  "useNoDaemonOnWindows": "auto",
+  "modeDefaults": {
+    "dev": { "model": null, "effort": null, "sandbox": null },
+    "audit": { "model": null, "effort": null, "sandbox": "read-only" },
+    "plan-review": { "model": null, "effort": null, "sandbox": "read-only" },
+    "review": { "model": null, "effort": null, "sandbox": "read-only" },
+    "research": { "model": null, "effort": null, "sandbox": "read-only" }
+  }
+}

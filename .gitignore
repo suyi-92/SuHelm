@@ -1,0 +1,21 @@
+.DS_Store
+Thumbs.db
+desktop.ini
+*.tmp
+.tmp-*
+*.log
+node_modules/
+
+# Local secrets & environment files
+.env
+.env.*
+!.env.example
+/.codex/auth.json
+
+# Orchestrator runtime, isolated worktrees & interrupted test fixtures
+/.worktree/
+/.suhelm/
+/.codex-runs/
+/codex-runs/
+/.gemini/codex-runs/
+/tests/.fixture-*/

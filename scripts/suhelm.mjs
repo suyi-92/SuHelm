@@ -1,0 +1,1785 @@
+#!/usr/bin/env node
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { finished } from 'node:stream/promises';
+import { fileURLToPath } from 'node:url';
+import { resolveWorkerDriver } from './drivers/index.mjs';
+import {
+  acquireFileLock,
+  DEFAULT_USER_CONFIG,
+  ensureDir,
+  expandHome,
+  generateJobId,
+  hashKey,
+  loadUserConfig,
+  normalizePathKey,
+  paginateText,
+  readJsonSoft,
+  readJsonStrictForUpdate,
+  resolveRunsHome,
+  truncateMarkdownSafe,
+  writeFileAtomic,
+  writeJsonAtomic,
+} from './format-utils.mjs';
+import {
+  auditTurnChanges,
+  captureWorkspaceSnapshot,
+  collectCommittedDiffFiles,
+  createIsolatedWorktree,
+  listOrchestratorWorktrees,
+  probeGitRoot,
+  removeIsolatedWorktree,
+  resolveAllowedPaths,
+  resolveReviewScope,
+  safeRealpath,
+} from './git-audit.mjs';
+import { runHostVerifyCommand } from './platform.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const SKILL_ROOT = path.resolve(__dirname, '..');
+const VALID_MODES = new Set(['dev', 'audit', 'plan-review', 'review', 'research']);
+const READ_ONLY_MODES = new Set(['audit', 'plan-review', 'review', 'research']);
+const VALID_SANDBOXES = new Set(['inherit', 'read-only', 'workspace-write', 'danger-full-access']);
+const MAX_LOG_BYTES = 50 * 1024 * 1024;
+const MAX_SAFE_TIMER_SECONDS = 2_147_000;
+
+const DEV_CHARTER = [
+  '[Executor Charter]',
+  '- You are paired 1:1 with the lead architect/orchestrator. Execute the requested scope end-to-end in this turn.',
+  '- Finish ALL requested edits and verification commands before stopping. Do NOT pause halfway with status updates, TODO placeholders, or "should I continue?" questions unless blocked by a real external error.',
+  '- Stay strictly within allowed_paths for manual source edits (normal .gitignore build/test artifacts do not violate scope).',
+  '- Use native patch/file editing tools rather than brittle shell string-replace scripts. Keep edits clean and minimal: NO defensive over-engineering, NO unrequested audit/hashing wrappers, and NO redundant restating/paper-trail comments (retain concise comments only where needed for algorithmic invariants, numerical stability, concurrency, or hardware constraints).',
+  '- You MAY use your native internal subagents (when supported by your runtime) for parallel read-only exploration or independent checks that genuinely speed up the turn, while keeping writes coordinated.',
+  '- Never wrap builds/tests in read-only overlays that hide disk artifacts. Lead your final reply with a concise verdict, changed files, exact verification results, and concrete blockers only.',
+].join('\n');
+
+const AUDIT_CHARTER = [
+  '[Adversarial Audit Charter]',
+  '- You are acting as an independent adversarial reviewer in STRICT READ-ONLY mode. Do NOT modify any workspace files.',
+  '- Hunt for real bugs, logic/concurrency flaws, boundary regressions, missing error handling, unverified claims, and security/data-loss risks.',
+  '- Every finding MUST cite concrete file paths/symbols and falsifiable evidence. Never list unproven suspicions as confirmed findings; record genuinely unverifiable runtime paths explicitly under verification_gaps rather than hedging.',
+].join('\n');
+
+const PLAN_REVIEW_CHARTER = [
+  '[Adversarial Plan Review Charter]',
+  '- You are acting as an independent architecture reviewer in STRICT READ-ONLY mode. Do NOT modify any workspace files.',
+  '- Stress-test assumptions, ordering dependencies, failure modes, and platform/concurrency risks before implementation.',
+  '- Cite concrete paths/constraints as evidence. Record unverified prerequisites or missing runtime checks under missing_prerequisites rather than inventing unsupported schema fields.',
+].join('\n');
+
+function printJson(obj) {
+  process.stdout.write(`${JSON.stringify(obj, null, 2)}\n`);
+}
+
+function fail(message, extra = {}) {
+  throw Object.assign(new Error(message), { extra });
+}
+
+function parseArgv(argv) {
+  const positionals = [];
+  const flags = Object.create(null);
+  const repeatable = new Set([
+    'allowed-path',
+    'acceptance',
+    'verify-cmd',
+    'image',
+    'enable',
+    'disable',
+    'extra-arg',
+  ]);
+  const booleanFlags = new Set([
+    'new-session',
+    'ephemeral',
+    'worktree',
+    'isolate-cache',
+    'host-verify',
+    'no-host-verify',
+    'no-daemon',
+    'daemon',
+    'no-schema',
+    'no-charter',
+    'break-on-loop',
+    'reset-failures',
+    'no-lock',
+    'dry-run',
+    'force',
+    'reset',
+    'json',
+    'help',
+    'h',
+  ]);
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--') {
+      positionals.push(...argv.slice(i + 1));
+      break;
+    }
+    if (!arg.startsWith('-') || arg === '-') {
+      positionals.push(arg);
+      continue;
+    }
+    if (arg === '-h' || arg === '--help') {
+      flags.help = true;
+      continue;
+    }
+    const eqIdx = arg.indexOf('=');
+    let name;
+    let value;
+    if (arg.startsWith('--') && eqIdx > 2) {
+      name = arg.slice(2, eqIdx);
+      value = arg.slice(eqIdx + 1);
+      if (booleanFlags.has(name)) {
+        if (value !== 'true' && value !== 'false') throw new Error(`--${name} must be true or false`);
+        value = value === 'true';
+      }
+    } else if (arg.startsWith('--')) {
+      name = arg.slice(2);
+      if (booleanFlags.has(name)) {
+        value = true;
+      } else {
+        if (i + 1 >= argv.length) throw new Error(`Missing value for --${name}`);
+        value = argv[++i];
+      }
+    } else {
+      throw new Error(`Unknown short flag: ${arg}. Use --help.`);
+    }
+
+    if (repeatable.has(name)) {
+      if (!Array.isArray(flags[name])) flags[name] = [];
+      flags[name].push(String(value));
+    } else {
+      flags[name] = value;
+    }
+  }
+  return { positionals, flags };
+}
+
+function showHelp() {
+  const text = `SuHelm (scripts/suhelm.mjs) — Cross-platform Multi-Agent Local CLI Orchestrator
+
+Usage:
+  node suhelm.mjs doctor [--worker codex-app-server|codex-exec] [--codex-source auto|desktop|cli] [--codex-bin <path>]
+  node suhelm.mjs run [options]
+  node suhelm.mjs inspect <job_id> [--section last_message|reasoning|turn_diff|events|progress|summary|structured] [--offset 0] [--max-chars 60000]
+  node suhelm.mjs sessions [--cwd <dir>] [--provider <name>] [--reset --slot <name>]
+  node suhelm.mjs worktree list|remove <path> [--cwd <dir>] [--force]
+  node suhelm.mjs config show|init|set <key> <value>
+  node suhelm.mjs gc [--keep 30] [--days 14]
+
+Key run options:
+  --mode dev|audit|plan-review|review|research   Execution role (default: dev)
+  --cwd <dir>                                    Target working directory (default: cwd)
+  --slot <name>                                  1:1 session slot name per repo+provider (default: default)
+  --prompt <text> | --prompt-file <path>         Task prompt (or read from stdin)
+  --worker codex-app-server|codex-exec           Worker driver selector (default: codex-app-server)
+  --backend app-server|exec                      Codex protocol alias (default: app-server for Desktop sidebar visibility)
+  --title <text>                                 Optional Codex Desktop sidebar title (app-server worker)
+  --codex-source auto|desktop|cli                Choose Codex Desktop vs PATH CLI (default: auto/newest)
+  --codex-bin <path>                             Explicit path to worker executable
+  --model <model|inherit>                        Override model or inherit provider config
+  --effort <level|inherit>                       Override reasoning effort (low|medium|high|xhigh|ultra|persistent|max|inherit)
+  --sandbox inherit|read-only|workspace-write|danger-full-access
+  --session <uuid> | --new-session | --ephemeral Session continuity controls (--ephemeral cannot combine with --session)
+  --allowed-path <path>                          Repeatable scope boundary for native Git audit
+  --acceptance <text>                            Repeatable hard acceptance criterion
+  --verify-cmd <cmd>                             Repeatable verification command (also run on host in writable dev mode)
+  --no-host-verify                               Skip outer host execution of --verify-cmd
+  --on-failure diagnose_and_fix|report           Failure policy written into prompt contract
+  --image <path>                                 Repeatable screenshot/design image (localImage in app-server, --image= in exec)
+  --base-ref <git-ref>                           Scope ref for review/audit modes
+  --schema <path> | --no-schema                  Override or disable structured output schema
+  --worktree [--worktree-name <slug>] [--isolate-cache]
+  --timeout <sec> | --verify-timeout <sec> | --idle-timeout <sec> | --max-repeat-fail <N> | --break-on-loop
+  --enable <feature> | --disable <feature> | --extra-arg <arg>
+  --reset-failures                               Reset consecutive failure circuit breaker
+  --dry-run                                      Resolve driver/args/prompt and exit without running worker
+`;
+  process.stdout.write(text);
+}
+
+function normalizeCommandSignature(cmd) {
+  return String(cmd || '').replace(/\s+/g, ' ').trim().slice(0, 200);
+}
+
+function resolveEffectiveSettings({ mode, flags, userConfig }) {
+  const modeDef = userConfig.modeDefaults?.[mode] || {};
+  const isReadOnlyMode = READ_ONLY_MODES.has(mode);
+  const driver = resolveWorkerDriver({
+    workerFlag: flags.worker,
+    backendFlag: flags.backend,
+    userConfig,
+  });
+
+  const binarySource = String(flags['codex-source'] || userConfig.binarySource || 'auto').toLowerCase();
+  const customBin = String(flags['codex-bin'] || userConfig.codexBin || '').trim();
+  const title = flags.title !== undefined ? String(flags.title) : '';
+
+  const rawModel = flags.model ?? modeDef.model ?? userConfig.defaultModel ?? 'inherit';
+  const model = !rawModel || rawModel === 'inherit' ? null : String(rawModel).trim();
+
+  const rawEffort = flags.effort ?? modeDef.effort ?? userConfig.defaultEffort ?? 'inherit';
+  const effort = !rawEffort || rawEffort === 'inherit' ? null : String(rawEffort).trim();
+
+  let sandbox = flags.sandbox ?? modeDef.sandbox ?? (isReadOnlyMode ? 'read-only' : userConfig.defaultWriteSandbox ?? 'inherit');
+  sandbox = String(sandbox || 'inherit').trim().toLowerCase();
+  if (isReadOnlyMode) {
+    const activeSandbox = flags.sandbox !== undefined ? flags.sandbox : modeDef.sandbox;
+    if (activeSandbox != null && String(activeSandbox).trim().toLowerCase() !== 'read-only') {
+      throw new Error(`${mode} requires --sandbox read-only. Use --mode dev for writes.`);
+    }
+    if (flags['host-verify'] || modeDef.hostVerify === true || userConfig.hostVerify === true) {
+      throw new Error('--host-verify requires --mode dev');
+    }
+    sandbox = 'read-only';
+  }
+  if (!VALID_SANDBOXES.has(sandbox)) {
+    throw new Error(`Invalid --sandbox "${sandbox}". Allowed: inherit, read-only, workspace-write, danger-full-access`);
+  }
+
+  let schemaPath = null;
+  if (!flags['no-schema']) {
+    if (flags.schema || flags['output-schema']) {
+      schemaPath = path.resolve(expandHome(String(flags.schema || flags['output-schema'])));
+      if (!fs.existsSync(schemaPath)) throw new Error(`Schema file not found: ${schemaPath}`);
+    } else if (mode === 'audit') {
+      schemaPath = path.join(SKILL_ROOT, 'schemas', 'audit.schema.json');
+    } else if (mode === 'plan-review') {
+      schemaPath = path.join(SKILL_ROOT, 'schemas', 'plan-review.schema.json');
+    }
+  }
+
+  const timeoutSeconds = Number(flags.timeout ?? userConfig.timeoutSeconds ?? 3600);
+  if (!Number.isFinite(timeoutSeconds) || timeoutSeconds < 0 || timeoutSeconds > MAX_SAFE_TIMER_SECONDS) {
+    throw new Error(`--timeout must be 0 (unlimited) or a number <= ${MAX_SAFE_TIMER_SECONDS} seconds`);
+  }
+  const rawVerifyTimeout = flags['verify-timeout'] ?? userConfig.hostVerifyTimeoutSeconds ?? timeoutSeconds;
+  const verifyTimeoutSeconds = Number(rawVerifyTimeout);
+  if (!Number.isFinite(verifyTimeoutSeconds) || verifyTimeoutSeconds < 0 || verifyTimeoutSeconds > MAX_SAFE_TIMER_SECONDS) {
+    throw new Error(`--verify-timeout must be 0 (unlimited) or a number <= ${MAX_SAFE_TIMER_SECONDS} seconds`);
+  }
+
+  return {
+    driver,
+    worker: driver.id,
+    provider: driver.provider,
+    backend: driver.backend,
+    binarySource,
+    customBin,
+    title,
+    model,
+    effort,
+    sandbox,
+    schemaPath,
+    timeoutSeconds,
+    verifyTimeoutSeconds,
+    idleTimeoutSeconds: Number(flags['idle-timeout'] ?? userConfig.idleTimeoutSeconds ?? 0),
+    maxBriefChars: Number(flags['max-brief-chars'] ?? userConfig.maxBriefChars ?? 6000),
+    maxRepeatFail: Number(flags['max-repeat-fail'] ?? userConfig.maxRepeatFail ?? 4),
+    postTurnGraceSeconds: Number(userConfig.postTurnGraceSeconds ?? 20),
+    useNoDaemonOnWindows: flags['no-daemon']
+      ? true
+      : flags.daemon
+        ? false
+        : userConfig.useNoDaemonOnWindows ?? 'auto',
+  };
+}
+
+function composePrompt({
+  userPrompt,
+  mode,
+  noCharter,
+  allowedPaths,
+  acceptance,
+  verifyCmds,
+  onFailure,
+  reviewScope,
+  workspaceSyncFiles,
+  workspaceSyncOmitted = 0,
+  previousSandbox,
+  currentSandbox,
+}) {
+  const sections = [];
+
+  if (!noCharter) {
+    if (mode === 'dev') sections.push(DEV_CHARTER);
+    else if (mode === 'audit') sections.push(AUDIT_CHARTER);
+    else if (mode === 'plan-review') sections.push(PLAN_REVIEW_CHARTER);
+  }
+
+  if (previousSandbox === 'read-only' && currentSandbox !== 'read-only' && currentSandbox !== 'inherit') {
+    sections.push(
+      '[Sandbox Restored]\nPrevious turn ran in read-only audit/review mode. Full write permissions for this turn have now been restored.',
+    );
+  }
+
+  if (workspaceSyncFiles?.length) {
+    const shown = workspaceSyncFiles.slice(0, 30);
+    const hidden = Math.max(0, workspaceSyncFiles.length - shown.length) + workspaceSyncOmitted;
+    const extra = hidden > 0 ? `\n- ... (${hidden} more files omitted)` : '';
+    sections.push(
+      `[Workspace Sync Note]\nSince the previous turn on this session, these workspace files changed externally (e.g. edits or commits by the lead architect). Re-read any relevant files before editing:\n${shown.map((f) => `- ${f}`).join('\n')}${extra}`,
+    );
+  }
+
+  if (reviewScope?.isGitRepo && (reviewScope.baseRef || reviewScope.files?.length)) {
+    const scopeLines = ['### Review Scope'];
+    if (reviewScope.root) scopeLines.push(`- Repository root: ${reviewScope.root}`);
+    if (reviewScope.baseRef) {
+      scopeLines.push(
+        `- Base ref: ${reviewScope.baseRef} (resolved: ${reviewScope.baseSha?.slice(0, 12) || '?'})`,
+      );
+      scopeLines.push(`- Merge base: ${reviewScope.mergeBaseSha?.slice(0, 12) || '?'}..${reviewScope.headSha?.slice(0, 12) || 'HEAD'}`);
+      scopeLines.push(`- Diff range: git diff ${reviewScope.mergeBaseSha || reviewScope.baseRef}..HEAD (plus current dirty working tree)`);
+    }
+    if (reviewScope.files?.length) {
+      const shown = reviewScope.files.slice(0, 80);
+      const hidden = reviewScope.files.length - shown.length;
+      const omitted = hidden > 0 ? `\n- ... (${hidden} more files omitted)` : '';
+      scopeLines.push(
+        `Changed files in scope (${reviewScope.files.length} total, relative to repository root):\n${shown.map((f) => `- ${f}`).join('\n')}${omitted}`,
+      );
+    } else if (reviewScope.baseRef) {
+      scopeLines.push('- No changed files detected between merge-base and working tree.');
+    }
+    sections.push(scopeLines.join('\n'));
+  }
+
+  sections.push(userPrompt.trim());
+
+  const contractLines = [];
+  if (allowedPaths?.length) {
+    contractLines.push('### Allowed Paths (Scope Boundary)');
+    for (const p of allowedPaths) contractLines.push(`- ${p}`);
+  }
+  if (acceptance?.length) {
+    contractLines.push('### Acceptance Criteria');
+    for (const a of acceptance) contractLines.push(`- ${a}`);
+  }
+  if (verifyCmds?.length) {
+    contractLines.push('### Verification Commands (must run & pass)');
+    for (const c of verifyCmds) contractLines.push(`- \`${c}\``);
+  }
+  if (onFailure && (acceptance?.length || verifyCmds?.length)) {
+    contractLines.push(`### On Failure Policy\n- ${onFailure}`);
+  }
+  if (contractLines.length) {
+    sections.push(contractLines.join('\n'));
+  }
+
+  return `${sections.join('\n\n')}\n`;
+}
+
+function readPromptFromFlagsOrStdin(flags) {
+  if (flags['prompt-file']) {
+    const file = path.resolve(expandHome(String(flags['prompt-file'])));
+    if (!fs.existsSync(file)) fail(`--prompt-file does not exist: ${file}`);
+    return fs.readFileSync(file, 'utf8');
+  }
+  if (flags.prompt !== undefined) {
+    return String(flags.prompt);
+  }
+  if (!process.stdin.isTTY) {
+    return fs.readFileSync(0, 'utf8');
+  }
+  fail('Missing task prompt. Pass --prompt "...", --prompt-file <path>, or pipe prompt via stdin.');
+}
+
+function sessionsFilePath(runsHome) {
+  return path.join(runsHome, 'sessions.json');
+}
+
+function makeSessionKey(repoKeyRoot, provider, slot) {
+  return `${hashKey(normalizePathKey(repoKeyRoot))}:${provider}:${slot}`;
+}
+
+function makeLegacySessionKey(repoKeyRoot, slot) {
+  return `${hashKey(normalizePathKey(repoKeyRoot))}:${slot}`;
+}
+
+function lookupSessionBinding(allSessions, repoKeyRoot, provider, slot) {
+  const key = makeSessionKey(repoKeyRoot, provider, slot);
+  if (Object.hasOwn(allSessions, key)) return { key, binding: allSessions[key] };
+  if (provider === 'codex') {
+    const legacyKey = makeLegacySessionKey(repoKeyRoot, slot);
+    if (Object.hasOwn(allSessions, legacyKey)) return { key: legacyKey, binding: allSessions[legacyKey] };
+  }
+  return { key, binding: null };
+}
+
+function loadSessions(runsHome) {
+  return readJsonSoft(sessionsFilePath(runsHome), {});
+}
+
+function updateSessions(runsHome, mutator) {
+  const file = sessionsFilePath(runsHome);
+  const lock = acquireFileLock(path.join(runsHome, 'sessions.lock'), { waitMs: 5000, label: 'sessions' });
+  try {
+    const all = readJsonStrictForUpdate(file, {});
+    if (!all || typeof all !== 'object' || Array.isArray(all)) {
+      throw new Error(`Invalid sessions state in ${file}`);
+    }
+    const next = mutator(all) || all;
+    writeJsonAtomic(file, next);
+    return next;
+  } finally {
+    lock.release();
+  }
+}
+
+async function cmdDoctor(flags) {
+  const runsHome = resolveRunsHome();
+  const { config, configPath, exists: configExists } = loadUserConfig(runsHome);
+  const driver = resolveWorkerDriver({
+    workerFlag: flags.worker,
+    backendFlag: flags.backend,
+    userConfig: config,
+  });
+  const binarySource = String(flags['codex-source'] || config.binarySource || 'auto').toLowerCase();
+  const customBin = String(flags['codex-bin'] || config.codexBin || '').trim();
+  const probe = driver.discover({ binarySource, customBin });
+  const providerDefaults = driver.readDefaults();
+  const cwd = path.resolve(expandHome(String(flags.cwd || process.cwd())));
+  const gitRes = await probeGitRoot(cwd);
+
+  let caps = { acceptsNoDaemon: false, supportsAppServer: false };
+  if (probe.found && probe.selected) {
+    caps = driver.probeCapabilities(probe.selected.path);
+  }
+
+  printJson({
+    ok: probe.found,
+    platform: {
+      os: process.platform,
+      arch: process.arch,
+      release: os.release(),
+      node_version: process.version,
+      shell: process.env.SHELL || process.env.ComSpec || 'unknown',
+    },
+    runs_home: runsHome,
+    user_config: {
+      path: configPath,
+      exists: configExists,
+      effective: config,
+    },
+    worker: {
+      id: driver.id,
+      provider: driver.provider,
+      backend: driver.backend,
+      preference: binarySource,
+      selected: probe.selected || null,
+      capabilities: caps,
+    },
+    codex_binary: {
+      preference: binarySource,
+      default_backend: config.defaultBackend,
+      selected: probe.selected || null,
+      cli_supports_app_server: caps.supportsAppServer,
+      cli_accepts_no_daemon: caps.acceptsNoDaemon,
+      passes_no_daemon_on_run:
+        driver.backend === 'exec' &&
+        process.platform === 'win32' &&
+        (config.useNoDaemonOnWindows === true || (config.useNoDaemonOnWindows === 'auto' && caps.acceptsNoDaemon)),
+      all_discovered: probe.candidates || [],
+      error: probe.error || null,
+    },
+    codex_config_toml_non_sensitive: providerDefaults,
+    subagents_note:
+      'Both codex-app-server and codex-exec inherit ~/.codex/config.toml (multi_agent + [agents] concurrency), allowing GPT inside Codex to spawn internal subagents. codex-app-server threads carry source="vscode" so they appear natively in Codex Desktop.',
+    cwd_git: gitRes,
+  });
+  process.exitCode = probe.found ? 0 : 1;
+}
+
+function matchesBuiltinSchema(value, schema) {
+  const type = Array.isArray(value) ? 'array' : value === null ? 'null' : Number.isInteger(value) ? 'integer' : typeof value;
+  if (![schema.type].flat().includes(type) || (schema.enum && !schema.enum.includes(value))) return false;
+  if (type === 'array') return value.every((v) => matchesBuiltinSchema(v, schema.items));
+  if (type !== 'object') return true;
+  return schema.required.every((k) => Object.hasOwn(value, k)) &&
+    Object.keys(value).every((k) => Object.hasOwn(schema.properties, k) && matchesBuiltinSchema(value[k], schema.properties[k]));
+}
+
+function usageWithRate(tokens) {
+  return {
+    ...tokens,
+    cache_hit_rate_pct: tokens.input_tokens > 0
+      ? Number((100 * tokens.cached_input_tokens / tokens.input_tokens).toFixed(2)) : null,
+  };
+}
+
+function measureUsage(usage, resumeId, threadId, previous, usageScope = 'session') {
+  const coreKeys = ['input_tokens', 'cached_input_tokens', 'output_tokens'];
+  const optKeys = ['cache_write_input_tokens', 'reasoning_output_tokens'];
+  const validCore = (u) => u && coreKeys.every((k) =>
+    Number.isSafeInteger(u[k]) && u[k] >= 0) && u.cached_input_tokens <= u.input_tokens;
+  if (!validCore(usage)) return { session: null, turn: null, reason: 'missing_or_invalid_usage' };
+  const cleanUsage = Object.fromEntries([
+    ...coreKeys.map((k) => [k, usage[k]]),
+    ...optKeys.filter((k) => Number.isSafeInteger(usage[k]) && usage[k] >= 0).map((k) => [k, usage[k]]),
+  ]);
+  const measured = usageWithRate(cleanUsage);
+  if (usageScope === 'turn') return { session: null, turn: measured, reason: null };
+  if (!resumeId) return { session: measured, turn: measured, reason: null };
+  if (threadId !== resumeId || previous?.threadId !== threadId || !validCore(previous)) {
+    return { session: measured, turn: null, reason: 'missing_same_thread_baseline' };
+  }
+  const delta = {};
+  for (const k of coreKeys) delta[k] = cleanUsage[k] - previous[k];
+  for (const k of optKeys) {
+    if (cleanUsage[k] !== undefined && Number.isSafeInteger(previous[k]) && cleanUsage[k] >= previous[k]) {
+      delta[k] = cleanUsage[k] - previous[k];
+    }
+  }
+  return validCore(delta) ? { session: measured, turn: usageWithRate(delta), reason: null }
+    : { session: measured, turn: null, reason: 'non_monotonic_usage' };
+}
+
+function clipStr(value, maxLen) {
+  if (typeof value !== 'string') return value ?? null;
+  return value.length > maxLen ? `${value.slice(0, maxLen)}...` : value;
+}
+
+function summarizeLargeStructured(structured) {
+  if (!structured || typeof structured !== 'object') return null;
+  const preview = {};
+  if (typeof structured.verdict === 'string') preview.verdict = clipStr(structured.verdict, 40);
+  if (typeof structured.summary === 'string') {
+    preview.summary = structured.summary.length > 600
+      ? `${structured.summary.slice(0, 600)}...(truncated)`
+      : structured.summary;
+  }
+  const listKey = Array.isArray(structured.findings)
+    ? 'findings'
+    : Array.isArray(structured.risks)
+      ? 'risks'
+      : null;
+  if (listKey) {
+    const items = structured[listKey];
+    const counts = { P0: 0, P1: 0, P2: 0 };
+    for (const item of items) {
+      if (item && Object.hasOwn(counts, item.severity)) counts[item.severity] += 1;
+    }
+    preview[`${listKey}_total`] = items.length;
+    preview.severity_counts = counts;
+    preview.top_items = items
+      .filter((i) => i && (i.severity === 'P0' || i.severity === 'P1'))
+      .slice(0, 5)
+      .map((i) => ({
+        id: clipStr(i.id, 40),
+        severity: i.severity,
+        title: clipStr(i.title || i.area || '', 200),
+        file: clipStr(i.file, 200),
+        line: i.line ?? null,
+      }));
+  }
+  if (Array.isArray(structured.missing_prerequisites)) {
+    preview.missing_prerequisites_total = structured.missing_prerequisites.length;
+  }
+  if (Array.isArray(structured.suggested_amendments)) {
+    preview.suggested_amendments_total = structured.suggested_amendments.length;
+  }
+  return preview;
+}
+
+function compactResult(summary) {
+  const audit = { ...summary.git_audit };
+  for (const [key, files] of Object.entries(audit)) {
+    if (!Array.isArray(files) || files.length <= 100) continue;
+    audit[`${key}_total`] = files.length;
+    audit[key] = files.slice(0, 100);
+  }
+  if (audit.diff_stat.length > 4000) {
+    audit.diff_stat_total_chars = audit.diff_stat.length;
+    audit.diff_stat = paginateText(audit.diff_stat, 0, 4000).content;
+  }
+  const result = { ...summary, git_audit: audit };
+  if (summary.structured && Buffer.byteLength(JSON.stringify(summary.structured), 'utf8') > 16_000) {
+    result.structured = summarizeLargeStructured(summary.structured);
+    result.structured_truncated = true;
+    result.last_message = 'Structured output previewed; full JSON is in artifacts.structured_file.';
+  }
+  // Enforce a soft overall UTF-8 byte budget (~32 KB) with progressive compaction while keeping counts & artifact links.
+  const byteSize = () => Buffer.byteLength(JSON.stringify(result, null, 2), 'utf8');
+  if (byteSize() > 32_000) {
+    if (Array.isArray(result.failed_commands)) {
+      result.failed_commands = result.failed_commands.slice(-3).map((fc) => ({
+        ...fc,
+        output_tail: clipStr(fc.output_tail, 600),
+      }));
+    }
+    if (Array.isArray(result.host_verify)) {
+      result.host_verify = result.host_verify.map((hv) => ({
+        ...hv,
+        outputTail: clipStr(hv.outputTail, 1200),
+      }));
+    }
+    if (audit.diff_stat.length > 1500) {
+      audit.diff_stat_total_chars ||= audit.diff_stat.length;
+      audit.diff_stat = paginateText(audit.diff_stat, 0, 1500).content;
+    }
+    if (byteSize() > 32_000) {
+      for (const [key, files] of Object.entries(audit)) {
+        if (!Array.isArray(files) || files.length <= 25) continue;
+        audit[`${key}_total`] ||= files.length;
+        audit[key] = files.slice(0, 25);
+      }
+    }
+    result.callback_compacted = true;
+  }
+  return result;
+}
+
+function acquireSessionLock(runsHome, key) {
+  return acquireFileLock(path.join(runsHome, 'locks', `session-${hashKey(key)}.lock`), {
+    waitMs: 3000, label: 'session',
+  });
+}
+
+async function cmdRun(flags) {
+  // Guard against recursive bidirectional delegation loops (e.g. Host A -> Worker B -> Host A).
+  const currentDepth = Math.max(0, Number.parseInt(process.env.SUHELM_DEPTH || '0', 10) || 0);
+  const maxDepthRaw = process.env.SUHELM_MAX_DEPTH;
+  const maxDepth = maxDepthRaw !== undefined && maxDepthRaw !== '' ? Number.parseInt(maxDepthRaw, 10) : 2;
+  if (Number.isInteger(maxDepth) && maxDepth > 0 && currentDepth >= maxDepth) {
+    fail(`Delegation depth limit reached (SUHELM_DEPTH=${currentDepth} >= ${maxDepth}). Refusing recursive worker dispatch.`, {
+      circuit_breaker: 'max_delegation_depth',
+      retry_recommended: false,
+    });
+  }
+
+  const runsHome = resolveRunsHome();
+  const { config: userConfig } = loadUserConfig(runsHome);
+
+  const mode = String(flags.mode || 'dev').toLowerCase();
+  if (!VALID_MODES.has(mode)) {
+    fail(`Invalid --mode "${mode}". Allowed: ${[...VALID_MODES].join(', ')}`);
+  }
+
+  const isEphemeral = Boolean(flags.ephemeral);
+  if (isEphemeral && flags.session) {
+    fail('--ephemeral cannot be combined with --session');
+  }
+
+  const effective = resolveEffectiveSettings({ mode, flags, userConfig });
+  const driver = effective.driver;
+
+  const rawPrompt = readPromptFromFlagsOrStdin(flags);
+  const initialCwd = safeRealpath(expandHome(String(flags.cwd || process.cwd())));
+  if (!fs.existsSync(initialCwd) || !fs.statSync(initialCwd).isDirectory()) {
+    fail(`Target --cwd directory does not exist: ${initialCwd}`);
+  }
+
+  const images = (flags.image || []).map((p) => {
+    const abs = path.resolve(initialCwd, expandHome(p));
+    if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
+      fail(`Image file not found: ${abs}`);
+    }
+    return abs;
+  });
+  driver.validateInputs({
+    mode,
+    sandbox: effective.sandbox,
+    images,
+    extraArgs: flags['extra-arg'] || [],
+  });
+
+  const binaryResult = driver.discover({
+    binarySource: effective.binarySource,
+    customBin: effective.customBin,
+    customOnly: true,
+  });
+  if (!binaryResult.found || !binaryResult.selected) {
+    fail(binaryResult.error || `Worker binary not found for ${driver.id}`);
+  }
+  const selectedBin = binaryResult.selected;
+  const providerDefaults = driver.readDefaults();
+
+  const isDryRun = Boolean(flags['dry-run']);
+  const initialGitProbe = await probeGitRoot(initialCwd);
+  const initialRepoKeyRoot = initialGitProbe.root || initialCwd;
+  const slot = String(flags.slot || 'default').trim() || 'default';
+
+  const schemaObject = effective.schemaPath ? readJsonStrictForUpdate(effective.schemaPath) : null;
+
+  if (isDryRun) {
+    const allSessions = isEphemeral || flags.worktree ? {} : loadSessions(runsHome);
+    const existingBinding = isEphemeral || flags.worktree
+      ? null
+      : lookupSessionBinding(allSessions, initialRepoKeyRoot, driver.provider, slot).binding;
+    let resumeThreadId = null;
+    if (flags.session) resumeThreadId = String(flags.session).trim();
+    else if (!flags['new-session'] && !isEphemeral && !flags.worktree && existingBinding?.threadId) {
+      resumeThreadId = existingBinding.threadId;
+    }
+    const sameThread = Boolean(resumeThreadId && resumeThreadId === existingBinding?.threadId && !flags['new-session']);
+    const previousSandbox = sameThread ? existingBinding.lastSandbox : null;
+    if (previousSandbox === 'read-only' && effective.sandbox === 'inherit') {
+      const restore = existingBinding.preReadOnlySandbox || providerDefaults.sandbox_mode;
+      if (['workspace-write', 'danger-full-access'].includes(restore)) effective.sandbox = restore;
+    }
+    const allowedPaths = resolveAllowedPaths(flags['allowed-path'], initialCwd, initialRepoKeyRoot)
+      .map((rel) => path.relative(initialCwd, path.resolve(initialRepoKeyRoot, rel)) || '.');
+    let reviewScope = null;
+    if (flags['base-ref'] !== undefined) {
+      reviewScope = await resolveReviewScope(initialCwd, String(flags['base-ref']));
+    }
+    const finalPrompt = composePrompt({
+      userPrompt: rawPrompt,
+      mode,
+      noCharter: Boolean(flags['no-charter']),
+      allowedPaths,
+      acceptance: flags.acceptance || [],
+      verifyCmds: flags['verify-cmd'] || [],
+      onFailure: String(flags['on-failure'] || 'diagnose_and_fix'),
+      reviewScope,
+      workspaceSyncFiles: [],
+      previousSandbox,
+      currentSandbox: effective.sandbox,
+    });
+    const prepared = driver.prepare({
+      binPath: selectedBin.path,
+      mode,
+      workingCwd: initialCwd,
+      isGitRepo: initialGitProbe.isGitRepo,
+      isResume: Boolean(resumeThreadId),
+      resumeSessionId: resumeThreadId,
+      isEphemeral,
+      resultFile: '<job_dir>/result.md',
+      effective,
+      previousSandbox,
+      providerDefaults,
+      schemaPath: effective.schemaPath,
+      schemaObject,
+      rawPrompt,
+      finalPrompt,
+      images,
+      enables: flags.enable || [],
+      disables: flags.disable || [],
+      extraArgs: flags['extra-arg'] || [],
+    });
+    const workerSummary = {
+      id: driver.id,
+      provider: driver.provider,
+      backend: driver.backend,
+      bin: selectedBin.path,
+      source: selectedBin.source,
+      version: selectedBin.version,
+      no_daemon: prepared.useNoDaemon,
+      model: effective.model || providerDefaults.model || 'inherit',
+      effort: effective.effort || providerDefaults.model_reasoning_effort || 'inherit',
+      sandbox: effective.sandbox,
+    };
+    printJson({
+      ok: true,
+      dry_run: true,
+      mode,
+      slot,
+      cwd: initialCwd,
+      worktree_requested: Boolean(flags.worktree),
+      timeout_seconds: effective.timeoutSeconds,
+      verify_timeout_seconds: effective.verifyTimeoutSeconds,
+      worker: workerSummary,
+      codex: {
+        bin: workerSummary.bin,
+        source: workerSummary.source,
+        backend: workerSummary.backend,
+        version: workerSummary.version,
+        no_daemon: workerSummary.no_daemon,
+        model: workerSummary.model,
+        effort: workerSummary.effort,
+        sandbox: workerSummary.sandbox,
+      },
+      resumed: Boolean(resumeThreadId),
+      thread_id: resumeThreadId,
+      thread_title: prepared.title || null,
+      allowed_paths: allowedPaths,
+      review_scope: reviewScope,
+      args: prepared.args,
+      ...prepared.dryRunDetails,
+      prompt: finalPrompt,
+    });
+    return;
+  }
+
+  ensureDir(runsHome);
+
+  let worktreeInfo = null;
+  let workingCwd = initialCwd;
+  let repoKeyRoot = initialRepoKeyRoot;
+  let sessionKey = makeSessionKey(repoKeyRoot, driver.provider, slot);
+  let codexSpawned = false;
+
+  const jobId = generateJobId(mode);
+  const jobDir = path.join(runsHome, 'jobs', jobId);
+  const eventsFile = path.join(jobDir, 'events.jsonl');
+  const progressFile = path.join(jobDir, 'progress.log');
+  const reasoningFile = path.join(jobDir, 'reasoning.md');
+  const resultFile = path.join(jobDir, 'result.md');
+  const structuredFile = path.join(jobDir, 'structured.json');
+  const patchFile = path.join(jobDir, 'turn.patch');
+  const metaFile = path.join(jobDir, 'meta.json');
+  const summaryFile = path.join(jobDir, 'summary.json');
+
+  const writeProgress = (line) => {
+    const ts = new Date().toTimeString().slice(0, 8);
+    try {
+      fs.appendFileSync(progressFile, `[${ts}] ${line}\n`, 'utf8');
+    } catch {
+      // Non-fatal.
+    }
+  };
+
+  let repoLock, sessionLock, meta;
+  const logs = [];
+  function openLog(file) {
+    const stream = fs.createWriteStream(file, { flags: 'a', encoding: 'utf8' });
+    logs.push({ stream, done: finished(stream).catch((err) => err) });
+    return stream;
+  }
+  async function closeLogs() {
+    const pending = logs.splice(0);
+    for (const { stream } of pending) stream.end();
+    const errors = await Promise.all(pending.map((log) => log.done));
+    if (errors.some(Boolean)) throw errors.find(Boolean);
+  }
+  const cancel = new AbortController();
+  let userCancelled = false;
+  const onSignal = () => {
+    userCancelled = true;
+    cancel.abort();
+  };
+  process.on('SIGINT', onSignal);
+  process.on('SIGTERM', onSignal);
+
+  try {
+    if (!flags.worktree && !isEphemeral) {
+      sessionLock = acquireSessionLock(runsHome, sessionKey);
+    }
+    const preBinding = isEphemeral
+      ? null
+      : lookupSessionBinding(loadSessions(runsHome), repoKeyRoot, driver.provider, slot).binding;
+    if (
+      !flags.worktree &&
+      !flags['new-session'] &&
+      !flags['reset-failures'] &&
+      !isEphemeral &&
+      !flags.session &&
+      preBinding &&
+      (preBinding.consecutiveFailures || 0) >= 3
+    ) {
+      fail(
+        `Circuit breaker tripped: slot "${slot}" has ${preBinding.consecutiveFailures} consecutive failed turns. Inspect prior failure before continuing, or pass --reset-failures / --new-session.`,
+        {
+          circuit_breaker: 'max_consecutive_failures',
+          retry_recommended: false,
+          last_job_id: preBinding.lastJobId || null,
+          thread_id: preBinding.threadId || null,
+        },
+      );
+    }
+    if (flags['allowed-path']?.length) {
+      resolveAllowedPaths(flags['allowed-path'], initialCwd, initialRepoKeyRoot);
+    }
+    if (flags.worktree) {
+      worktreeInfo = await createIsolatedWorktree(initialCwd, flags['worktree-name'] || flags.slot || mode);
+      workingCwd = safeRealpath(worktreeInfo.worktreeCwd);
+      const wtProbe = await probeGitRoot(workingCwd);
+      repoKeyRoot = wtProbe.root || workingCwd;
+      sessionKey = makeSessionKey(repoKeyRoot, driver.provider, slot);
+      if (!isEphemeral) sessionLock = acquireSessionLock(runsHome, sessionKey);
+    }
+    // Keep the repository write lock provider-independent so different workers cannot write concurrently to the same checkout.
+    if (effective.sandbox !== 'read-only' && !flags.worktree && !flags['no-lock']) {
+      const lockPath = path.join(runsHome, 'locks', `repo-${hashKey(normalizePathKey(repoKeyRoot))}.lock`);
+      repoLock = acquireFileLock(lockPath, { waitMs: 3000, staleMs: 6 * 3600_000, label: `write:${repoKeyRoot}` });
+    }
+    const existingLookup = isEphemeral
+      ? { key: sessionKey, binding: null }
+      : lookupSessionBinding(loadSessions(runsHome), repoKeyRoot, driver.provider, slot);
+    const existingBinding = existingLookup.binding;
+    if (
+      flags.worktree &&
+      !flags['new-session'] &&
+      !flags['reset-failures'] &&
+      !isEphemeral &&
+      !flags.session &&
+      existingBinding &&
+      (existingBinding.consecutiveFailures || 0) >= 3
+    ) {
+      fail(
+        `Circuit breaker tripped: slot "${slot}" has ${existingBinding.consecutiveFailures} consecutive failed turns. Inspect prior failure before continuing, or pass --reset-failures / --new-session.`,
+        {
+          circuit_breaker: 'max_consecutive_failures',
+          retry_recommended: false,
+          last_job_id: existingBinding.lastJobId || null,
+          thread_id: existingBinding.threadId || null,
+        },
+      );
+    }
+
+    let resumeThreadId = null;
+    if (flags.session) {
+      resumeThreadId = String(flags.session).trim();
+    } else if (!flags['new-session'] && !isEphemeral && existingBinding?.threadId) {
+      resumeThreadId = existingBinding.threadId;
+    }
+
+    const sameThread = Boolean(resumeThreadId && resumeThreadId === existingBinding?.threadId && !flags['new-session']);
+    const previousSandbox = sameThread ? existingBinding.lastSandbox : null;
+    if (previousSandbox === 'read-only' && effective.sandbox === 'inherit') {
+      const restore = existingBinding.preReadOnlySandbox || providerDefaults.sandbox_mode;
+      if (['workspace-write', 'danger-full-access'].includes(restore)) effective.sandbox = restore;
+    }
+    const readOnly = effective.sandbox === 'read-only';
+    const allowedPaths = resolveAllowedPaths(flags['allowed-path'], workingCwd, repoKeyRoot, worktreeInfo?.repoRoot)
+      .map((rel) => path.relative(workingCwd, path.resolve(repoKeyRoot, rel)) || '.');
+    const beforeSnap = await captureWorkspaceSnapshot(workingCwd, { readOnly });
+    if (beforeSnap.error) {
+      fail(`Pre-turn Git snapshot failed: ${beforeSnap.error}`, {
+        git_snapshot_error: beforeSnap.error,
+        retry_recommended: false,
+      });
+    }
+
+    let workspaceSyncFiles = [];
+    let workspaceSyncOmitted = 0;
+    if (sameThread && beforeSnap.isGitRepo) {
+      const priorDirty = new Set(existingBinding.lastDirtyFiles || []);
+      const current = new Set(beforeSnap.dirtyFiles);
+      const changedSet = new Set(
+        [...new Set([...priorDirty, ...current])].filter((f) => {
+          const old = existingBinding.lastDirtyFingerprints?.[f];
+          const now = beforeSnap.fingerprints[f];
+          return !priorDirty.has(f) || !current.has(f) || old?.size !== now?.size || old?.mtimeMs !== now?.mtimeMs;
+        }),
+      );
+      const headerItems = [];
+      if (beforeSnap.head && existingBinding.lastHead !== beforeSnap.head) {
+        const fromLabel = existingBinding.lastHead ? existingBinding.lastHead.slice(0, 8) : '(unborn)';
+        headerItems.push(`(HEAD advanced ${fromLabel} -> ${beforeSnap.head.slice(0, 8)})`);
+        const committed = await collectCommittedDiffFiles(beforeSnap.root, existingBinding.lastHead, beforeSnap.head, 30);
+        for (const f of committed.files) changedSet.add(f);
+        workspaceSyncOmitted = Math.max(0, committed.total - committed.files.length);
+      }
+      workspaceSyncFiles = [...headerItems, ...[...changedSet].sort()];
+    }
+
+    let reviewScope = null;
+    if (flags['base-ref'] !== undefined) {
+      reviewScope = await resolveReviewScope(workingCwd, String(flags['base-ref']));
+    }
+
+    const acceptance = flags.acceptance || [];
+    const verifyCmds = flags['verify-cmd'] || [];
+    const onFailure = String(flags['on-failure'] || 'diagnose_and_fix');
+
+    const finalPrompt = composePrompt({
+      userPrompt: rawPrompt,
+      mode,
+      noCharter: Boolean(flags['no-charter']),
+      allowedPaths,
+      acceptance,
+      verifyCmds,
+      onFailure,
+      reviewScope,
+      workspaceSyncFiles,
+      workspaceSyncOmitted,
+      previousSandbox,
+      currentSandbox: effective.sandbox,
+    });
+
+    const prepared = driver.prepare({
+      binPath: selectedBin.path,
+      mode,
+      workingCwd,
+      isGitRepo: beforeSnap.isGitRepo,
+      isResume: Boolean(resumeThreadId),
+      resumeSessionId: resumeThreadId,
+      isEphemeral,
+      resultFile,
+      effective,
+      previousSandbox,
+      providerDefaults,
+      schemaPath: effective.schemaPath,
+      schemaObject,
+      rawPrompt,
+      finalPrompt,
+      images,
+      enables: flags.enable || [],
+      disables: flags.disable || [],
+      extraArgs: flags['extra-arg'] || [],
+    });
+
+    const extraEnv = { SUHELM_DEPTH: String(currentDepth + 1) };
+    if (flags['isolate-cache']) {
+      const cacheRoot = ensureDir(path.join(jobDir, '.codex-cache'));
+      extraEnv.CARGO_TARGET_DIR = path.join(cacheRoot, 'cargo-target');
+      extraEnv.UV_CACHE_DIR = path.join(cacheRoot, 'uv-cache');
+      extraEnv.PYTEST_CACHE_DIR = path.join(cacheRoot, 'pytest-cache');
+    }
+
+    const startedAtIso = new Date().toISOString();
+    const startedMs = Date.now();
+    ensureDir(jobDir);
+    meta = {
+      job_id: jobId,
+      status: 'running',
+      phase: 'spawning',
+      mode,
+      slot,
+      cwd: workingCwd,
+      repo_root: beforeSnap.root,
+      branch: beforeSnap.branch,
+      worktree: worktreeInfo,
+      worker_id: driver.id,
+      worker_provider: driver.provider,
+      codex_bin: selectedBin.path,
+      codex_version: selectedBin.version,
+      codex_source: selectedBin.source,
+      codex_backend: driver.backend,
+      no_daemon: prepared.useNoDaemon,
+      model: effective.model || providerDefaults.model || 'inherit',
+      effort: effective.effort || providerDefaults.model_reasoning_effort || 'inherit',
+      sandbox: effective.sandbox,
+      resumed: Boolean(resumeThreadId),
+      thread_id: resumeThreadId,
+      thread_title: prepared.title || null,
+      pid: process.pid,
+      started_at: startedAtIso,
+      updated_at: startedAtIso,
+      last_activity_at: startedAtIso,
+      current_activity: `starting ${driver.id}`,
+      files_touched_count: 0,
+      subagent_events: 0,
+      usage: null,
+    };
+    const persistMeta = () => {
+      meta.updated_at = new Date().toISOString();
+      try {
+        writeJsonAtomic(metaFile, meta);
+      } catch {
+        // Non-fatal during streaming.
+      }
+    };
+    writeJsonAtomic(metaFile, meta);
+
+    writeProgress(
+      `start job=${jobId} mode=${mode} worker=${driver.id} bin=${path.basename(selectedBin.path)}(${selectedBin.version || '?'}) model=${meta.model} effort=${meta.effort} sandbox=${meta.sandbox} resumed=${meta.resumed}`,
+    );
+
+    const eventsStream = openLog(eventsFile);
+    const reasoningStream = openLog(reasoningFile);
+    let eventsBytes = 0;
+
+    let activeThreadId = resumeThreadId;
+    let lastAgentMessage = '';
+    let failedMessage = null;
+    let lastEventError = '';
+    let usage = null;
+    let circuitBreaker = null;
+    const warnings = [];
+    if (worktreeInfo?.dirtyBaseWarning) warnings.push('dirty_base_worktree_uses_HEAD_only');
+    if (sameThread && existingBinding) {
+      const drifts = [];
+      if (existingBinding.lastModel && existingBinding.lastModel !== meta.model) {
+        drifts.push(`model:${existingBinding.lastModel}->${meta.model}`);
+      }
+      if (existingBinding.lastEffort && existingBinding.lastEffort !== meta.effort) {
+        drifts.push(`effort:${existingBinding.lastEffort}->${meta.effort}`);
+      }
+      if (existingBinding.lastCodexBin && normalizePathKey(existingBinding.lastCodexBin) !== normalizePathKey(selectedBin.path)) {
+        drifts.push('codex_bin');
+      }
+      if (drifts.length) warnings.push(`resume_config_changed:${drifts.join(',')}`);
+    }
+    const touchedPathsFromEvents = new Set();
+    const failedCommands = [];
+    let lastFailedCmdSig = '';
+    let repeatFailCount = 0;
+
+    // Single normalized event consumer shared across all Worker Drivers.
+    const events = {
+      onChildSpawned: (pid) => {
+        codexSpawned = true;
+        meta.codex_pid = pid;
+        meta.phase = 'running';
+        persistMeta();
+      },
+      onRawLine: (line) => {
+        meta.last_activity_at = new Date().toISOString();
+        if (eventsBytes < MAX_LOG_BYTES) {
+          const chunk = `${line}\n`;
+          eventsStream.write(chunk);
+          eventsBytes += Buffer.byteLength(chunk, 'utf8');
+        }
+      },
+      onStderrLine: (line) => writeProgress(`[stderr] ${line.slice(0, 220)}`),
+      onProgress: (line) => {
+        if (line === '[turn.completed] ok') {
+          meta.phase = 'finalizing';
+          persistMeta();
+        }
+        writeProgress(line);
+      },
+      onSessionId: (sid) => {
+        activeThreadId = sid;
+        meta.thread_id = sid;
+        meta.phase = 'thinking';
+        writeProgress(`[thread] ${sid}`);
+        persistMeta();
+      },
+      onAgentMessage: (text) => {
+        lastAgentMessage = text;
+        meta.phase = 'responding';
+        meta.current_activity = 'produced final answer';
+        writeProgress(`[answer] ${text.slice(0, 140).replace(/\s+/g, ' ')}`);
+        persistMeta();
+      },
+      onReasoning: (text) => {
+        reasoningStream.write(`---\n${text.trim()}\n\n`);
+        meta.phase = 'thinking';
+        meta.current_activity = 'reasoning';
+        writeProgress('[thinking] (recorded to reasoning.md)');
+        persistMeta();
+      },
+      onFileChange: (paths) => {
+        for (const p of paths) touchedPathsFromEvents.add(p);
+        repeatFailCount = 0;
+        lastFailedCmdSig = '';
+        meta.files_touched_count = touchedPathsFromEvents.size;
+        meta.phase = 'editing';
+        meta.current_activity = `edited ${paths.length} file(s)`;
+        writeProgress(`[edit] ${paths.length} file(s) (total touched: ${touchedPathsFromEvents.size})`);
+        persistMeta();
+      },
+      onCommandStarted: (cmd) => {
+        meta.phase = 'running_command';
+        meta.current_activity = cmd.slice(0, 120);
+        writeProgress(`[cmd:start] ${cmd.slice(0, 180)}`);
+        persistMeta();
+      },
+      onCommandCompleted: ({ command: cmd, exitCode, aggregatedOutput }) => {
+        meta.phase = 'running_command';
+        meta.current_activity = cmd.slice(0, 120);
+        writeProgress(`[cmd:done exit=${exitCode ?? '?'}] ${cmd.slice(0, 180)}`);
+        let shouldBreak = false;
+        if (exitCode === 0) {
+          repeatFailCount = 0;
+          lastFailedCmdSig = '';
+        } else if (exitCode !== null) {
+          failedCommands.push({
+            command: cmd.slice(0, 400),
+            exit_code: exitCode,
+            output_tail: aggregatedOutput.length > 2500
+              ? `...(truncated)\n${aggregatedOutput.slice(-2500)}`
+              : aggregatedOutput,
+          });
+          if (failedCommands.length > 15) failedCommands.shift();
+          const sig = normalizeCommandSignature(cmd);
+          if (sig && sig === lastFailedCmdSig) repeatFailCount += 1;
+          else {
+            lastFailedCmdSig = sig;
+            repeatFailCount = 1;
+          }
+          if (repeatFailCount >= effective.maxRepeatFail) {
+            const warnMsg = `repeated_failing_command_x${repeatFailCount}`;
+            if (!warnings.includes(warnMsg)) warnings.push(warnMsg);
+            writeProgress(`[warn] same command failed ${repeatFailCount}x without edits: ${sig.slice(0, 120)}`);
+            if (flags['break-on-loop']) {
+              circuitBreaker = 'repeat_failure_loop';
+              writeProgress('[breaker] aborting due to --break-on-loop');
+              shouldBreak = true;
+            }
+          }
+        }
+        persistMeta();
+        return shouldBreak;
+      },
+      onSubagentEvent: (itemType, detail) => {
+        meta.subagent_events += 1;
+        meta.phase = 'subagent';
+        meta.current_activity = `subagent: ${detail.slice(0, 100)}`;
+        writeProgress(`[subagent] ${itemType} (${detail.slice(0, 120)})`);
+        persistMeta();
+      },
+      onUsage: (normalized) => {
+        usage = normalized;
+        meta.usage = normalized;
+        persistMeta();
+      },
+      onTurnFailed: (msg) => {
+        failedMessage = msg;
+        writeProgress(`[turn.failed] ${msg.slice(0, 240)}`);
+      },
+      onEventError: (msg) => {
+        lastEventError = msg;
+        writeProgress(`[error] ${msg.slice(0, 240)}`);
+      },
+      onWarning: (w) => {
+        if (!warnings.includes(w)) warnings.push(w);
+      },
+    };
+
+    const driverResult = await driver.run({
+      binPath: selectedBin.path,
+      prepared,
+      extraEnv,
+      workingCwd,
+      effective,
+      cancelSignal: cancel.signal,
+      isUserCancelled: () => userCancelled,
+      events,
+    });
+    await closeLogs();
+
+    codexSpawned = driverResult.codexSpawned;
+    const {
+      exitCode,
+      signal,
+      spawnErr,
+      exitedBeforeReap,
+      exitCodeBeforeReap,
+      exitSignalBeforeReap,
+      postTurnReaped,
+      terminationUnconfirmed,
+      timedOut,
+      idleTimedOut,
+      loopBroken,
+      turnCompleted,
+      titleApplied,
+      stderrTail,
+    } = driverResult;
+    activeThreadId = driverResult.sessionId || activeThreadId;
+    if (titleApplied) meta.thread_title = titleApplied;
+
+    let fullLastMessage = '';
+    if (fs.existsSync(resultFile)) {
+      fullLastMessage = fs.readFileSync(resultFile, 'utf8');
+    }
+    if (!fullLastMessage.trim() && lastAgentMessage) {
+      fullLastMessage = lastAgentMessage;
+      writeFileAtomic(resultFile, fullLastMessage);
+    }
+
+    let structuredOutput = null;
+    let schemaFailed = false;
+    if (effective.schemaPath) {
+      try {
+        structuredOutput = JSON.parse(fullLastMessage);
+      } catch {
+        schemaFailed = true;
+      }
+      if (!schemaFailed) {
+        writeJsonAtomic(structuredFile, structuredOutput);
+        if (['audit', 'plan-review'].includes(mode) &&
+            effective.schemaPath === path.join(SKILL_ROOT, 'schemas', `${mode}.schema.json`)) {
+          schemaFailed = !matchesBuiltinSchema(structuredOutput, readJsonStrictForUpdate(effective.schemaPath));
+        }
+      }
+      if (schemaFailed) warnings.push('schema_validation_failed');
+    }
+
+    let worktreeCleanedUp = false;
+    const needStageOnAfter = readOnly || !beforeSnap.indexRef;
+    const snapshotOptions = { readOnly, captureBaseline: false, captureStage: needStageOnAfter };
+    let afterSnap = (!codexSpawned && spawnErr)
+      ? beforeSnap
+      : await captureWorkspaceSnapshot(workingCwd, snapshotOptions);
+    if (worktreeInfo && !codexSpawned && spawnErr) {
+      try {
+        await removeIsolatedWorktree(initialCwd, worktreeInfo.worktreeDir, { force: true });
+        worktreeCleanedUp = true;
+      } catch {
+        // Best-effort cleanup.
+      }
+    }
+
+    const scope = { cwd: workingCwd, allowedPaths, originalRoot: worktreeInfo?.repoRoot };
+    const gitAudit = await auditTurnChanges({
+      ...scope, before: beforeSnap, after: afterSnap, touchedPathsFromEvents: [...touchedPathsFromEvents],
+    });
+    if (gitAudit.turn_patch) writeFileAtomic(patchFile, gitAudit.turn_patch);
+    if (gitAudit.coverage === 'non_git_event_only') warnings.push('non_git_event_only');
+    if (gitAudit.unexpected_changed_files.length) {
+      warnings.push(`unexpected_changed_files:${gitAudit.unexpected_changed_files.length}`);
+      const unexpected = new Set(gitAudit.unexpected_changed_files);
+      const removed = gitAudit.removed_untracked_files.filter((f) => unexpected.has(f));
+      if (removed.length) warnings.push(`unexpected_removed_untracked_files:${removed.length}`);
+    }
+    if (gitAudit.outside_repo_edits.length) warnings.push(`outside_repo_edits:${gitAudit.outside_repo_edits.length}`);
+    if (gitAudit.directory_boundaries.length) warnings.push('directory_boundaries_not_recursively_audited');
+
+    // Explicit read-only postcondition: any detected workspace mutation during a read-only turn fails closed.
+    const readOnlyMutated = readOnly && (
+      gitAudit.turn_changed_files.length > 0 ||
+      gitAudit.staged_changed_files.length > 0 ||
+      gitAudit.edited_ignored_files.length > 0 ||
+      gitAudit.outside_repo_edits.length > 0
+    );
+    if (readOnlyMutated) warnings.push('read_only_workspace_mutated');
+
+    const exitedCleanly = exitCode === 0 && !signal && !spawnErr;
+    const priorFailedExit = exitedBeforeReap && (exitCodeBeforeReap !== 0 || exitSignalBeforeReap !== null);
+    const confirmedPostTurnReap =
+      postTurnReaped && turnCompleted && !priorFailedExit && !terminationUnconfirmed && !spawnErr && !userCancelled;
+    if (terminationUnconfirmed) {
+      circuitBreaker ||= 'unconfirmed_process_termination';
+    } else if (failedMessage || (!exitedCleanly && !confirmedPostTurnReap && !userCancelled && !timedOut && !idleTimedOut)) {
+      circuitBreaker ||= driver.classifyError(failedMessage || lastEventError || stderrTail);
+    }
+    const codexOk = turnCompleted && (exitedCleanly || confirmedPostTurnReap) && !failedMessage && !schemaFailed &&
+      !userCancelled && !timedOut && !idleTimedOut && !loopBroken && !readOnlyMutated;
+
+    const hostVerifyResults = [];
+    gitAudit.host_verify_changed_files = [];
+    if (codexOk && !readOnly && mode === 'dev' && verifyCmds.length && flags['host-verify'] !== false && !flags['no-host-verify']) {
+      meta.phase = 'host_verifying';
+      persistMeta();
+      const verifyTimeoutMs = effective.verifyTimeoutSeconds > 0 ? effective.verifyTimeoutSeconds * 1000 : 0;
+      for (const cmd of verifyCmds) {
+        const tag = `[host-verify ${hostVerifyResults.length + 1}/${verifyCmds.length}]`;
+        writeProgress(`${tag} ${cmd}`);
+        const result = await runHostVerifyCommand(cmd, workingCwd, verifyTimeoutMs, extraEnv, cancel.signal);
+        hostVerifyResults.push(result);
+        writeProgress(`${tag} ${result.passed ? 'PASS' : 'FAIL'} (exit=${result.exitCode}, ${result.durationMs}ms)`);
+        if (result.terminationUnconfirmed) circuitBreaker ||= 'unconfirmed_process_termination';
+        if (!result.passed || userCancelled) break;
+      }
+      const hostSnapOpts = { readOnly: true, captureBaseline: false, captureStage: false };
+      const finalSnap = await captureWorkspaceSnapshot(workingCwd, hostSnapOpts);
+      const hostAudit = await auditTurnChanges({ ...scope, before: afterSnap, after: finalSnap, lightweight: true });
+      afterSnap = finalSnap;
+      gitAudit.host_verify_changed_files = hostAudit.turn_changed_files;
+      if (hostAudit.turn_changed_files.length) warnings.push(`host_verify_changed_files:${hostAudit.turn_changed_files.length}`);
+      if (hostAudit.unexpected_changed_files.length) {
+        gitAudit.host_verify_unexpected_files = hostAudit.unexpected_changed_files;
+        warnings.push(`host_verify_unexpected_files:${hostAudit.unexpected_changed_files.length}`);
+      }
+      if (hostAudit.error) {
+        gitAudit.status = 'incomplete';
+        if (!hostAudit.patch_only_error) gitAudit.patch_only_error = false;
+        gitAudit.error = [gitAudit.error, `host verification: ${hostAudit.error}`].filter(Boolean).join('\n');
+      }
+    }
+    if (gitAudit.error) warnings.push(`git_audit_${gitAudit.status}`);
+
+    const failedHost = hostVerifyResults.find((r) => !r.passed);
+    const blockingGitError = Boolean(gitAudit.error && !gitAudit.patch_only_error);
+    const overallOk = codexOk && !userCancelled && !failedHost && !blockingGitError;
+    const winHint = driver.formatHint(exitCode, stderrTail);
+    let errorMessage = null;
+    if (userCancelled) errorMessage = 'user_cancelled';
+    else if (spawnErr) errorMessage = spawnErr.message;
+    else if (priorFailedExit) errorMessage = lastEventError || stderrTail.trim().slice(-1000) || `Worker exited with code ${exitCodeBeforeReap ?? exitSignalBeforeReap}`;
+    else if (postTurnReaped && !confirmedPostTurnReap) errorMessage = 'post_turn_reaped';
+    else if (timedOut) errorMessage = `Wall timeout exceeded (${effective.timeoutSeconds}s)`;
+    else if (idleTimedOut) errorMessage = `Idle timeout exceeded (${effective.idleTimeoutSeconds}s)`;
+    else if (loopBroken) errorMessage = `Repeated failing command loop (${repeatFailCount}x)`;
+    else if (failedMessage) errorMessage = failedMessage;
+    else if (!exitedCleanly && !confirmedPostTurnReap) errorMessage = lastEventError || stderrTail.trim().slice(-1000) || `Worker exited with code ${exitCode}`;
+    else if (!turnCompleted) errorMessage = 'Missing turn.completed';
+    else if (schemaFailed) errorMessage = 'schema_validation_failed';
+    else if (readOnlyMutated) errorMessage = 'Read-only run unexpectedly modified workspace files';
+    else if (failedHost) errorMessage = `Host verification failed on: ${failedHost.command}`;
+    else if (blockingGitError) errorMessage = gitAudit.error;
+
+    const measured = measureUsage(usage, resumeThreadId, activeThreadId, existingBinding?.lastThreadUsage, driver.usageScope);
+    if (measured.reason && resumeThreadId) warnings.push(`turn_usage_unavailable:${measured.reason}`);
+    let consecutiveFailures = 0;
+    if (!isEphemeral && !worktreeCleanedUp) {
+      updateSessions(runsHome, (all) => {
+        const prev = lookupSessionBinding(all, repoKeyRoot, driver.provider, slot).binding || {};
+        const reset = flags['reset-failures'] || flags['new-session'];
+        const prevFailures = reset ? 0 : prev.consecutiveFailures || 0;
+        consecutiveFailures = overallOk ? 0 : userCancelled ? prevFailures : prevFailures + 1;
+        const continuing = activeThreadId && activeThreadId === prev.threadId && !flags['new-session'];
+        const priorWrite = continuing && (prev.lastSandbox === 'read-only' ? prev.preReadOnlySandbox : prev.lastSandbox);
+        const lastSandbox = effective.sandbox === 'inherit' ? providerDefaults.sandbox_mode || 'inherit' : effective.sandbox;
+        const legacyKey = makeLegacySessionKey(repoKeyRoot, slot);
+        if (driver.provider === 'codex' && legacyKey !== sessionKey && Object.hasOwn(all, legacyKey)) {
+          delete all[legacyKey];
+        }
+        all[sessionKey] = {
+          sessionKey,
+          provider: driver.provider,
+          workerId: driver.id,
+          repoRoot: repoKeyRoot,
+          cwd: workingCwd,
+          slot,
+          threadId: activeThreadId || null,
+          lastSandbox,
+          preReadOnlySandbox: lastSandbox === 'read-only' && ['workspace-write', 'danger-full-access'].includes(priorWrite)
+            ? priorWrite : null,
+          lastModel: meta.model,
+          lastEffort: meta.effort,
+          lastCodexBin: selectedBin.path,
+          lastThreadUsage: activeThreadId && measured.session ? { threadId: activeThreadId, ...usage } : null,
+          turnCount: (continuing ? prev.turnCount || 0 : 0) + 1,
+          consecutiveFailures,
+          lastHead: afterSnap.head,
+          lastDirtyFiles: afterSnap.dirtyFiles,
+          lastDirtyFingerprints: afterSnap.fingerprints,
+          lastJobId: jobId,
+          updatedAt: new Date().toISOString(),
+        };
+      });
+    }
+
+    const durationMs = Date.now() - startedMs;
+    meta.status = overallOk ? 'completed' : 'failed';
+    meta.phase = 'done';
+    meta.duration_ms = durationMs;
+    meta.exit_code = exitCode;
+    meta.user_cancelled = userCancelled;
+    meta.post_turn_reaped = postTurnReaped;
+    meta.error = errorMessage;
+    meta.circuit_breaker = circuitBreaker;
+    if (worktreeCleanedUp) meta.worktree = null;
+
+    const truncatedBrief = truncateMarkdownSafe(fullLastMessage, effective.maxBriefChars);
+    const { turn_patch, ...auditSummary } = gitAudit;
+    const scopeOk =
+      !readOnlyMutated &&
+      gitAudit.unexpected_changed_files.length === 0 &&
+      gitAudit.outside_repo_edits.length === 0 &&
+      !(gitAudit.host_verify_unexpected_files?.length);
+    const workerSummary = {
+      id: driver.id,
+      provider: driver.provider,
+      backend: driver.backend,
+      bin: selectedBin.path,
+      source: selectedBin.source,
+      version: selectedBin.version,
+      no_daemon: prepared.useNoDaemon,
+      model: meta.model,
+      effort: meta.effort,
+      sandbox: effective.sandbox,
+    };
+    const summary = {
+      ok: overallOk,
+      scope_ok: scopeOk,
+      job_id: jobId,
+      mode,
+      slot,
+      status: meta.status,
+      user_cancelled: userCancelled,
+      post_turn_reaped: postTurnReaped,
+      duration_ms: durationMs,
+      verify_timeout_seconds: effective.verifyTimeoutSeconds,
+      worker: workerSummary,
+      codex: {
+        bin: workerSummary.bin,
+        source: workerSummary.source,
+        backend: workerSummary.backend,
+        version: workerSummary.version,
+        no_daemon: workerSummary.no_daemon,
+        model: workerSummary.model,
+        effort: workerSummary.effort,
+        sandbox: workerSummary.sandbox,
+      },
+      thread_id: activeThreadId,
+      thread_title: titleApplied,
+      resumed: Boolean(resumeThreadId),
+      usage_scope: driver.usageScope,
+      usage: measured.session,
+      session_usage: measured.session,
+      turn_usage: measured.turn,
+      turn_usage_unavailable_reason: measured.reason,
+      subagent_events: meta.subagent_events,
+      worktree: worktreeCleanedUp ? null : worktreeInfo,
+      git_audit: auditSummary,
+      host_verify: hostVerifyResults.length ? hostVerifyResults : null,
+      structured: structuredOutput,
+      last_message: structuredOutput
+        ? '(parsed into structured field; full raw text in artifacts.result_file)'
+        : truncatedBrief.text,
+      last_message_truncated: truncatedBrief.truncated,
+      last_message_total_chars: truncatedBrief.totalChars,
+      last_message_next_offset: truncatedBrief.nextOffset,
+      failed_commands: failedCommands.length ? failedCommands.slice(-5) : undefined,
+      warnings,
+      circuit_breaker:
+        circuitBreaker || (consecutiveFailures >= 3 ? 'max_consecutive_failures' : null),
+      retry_recommended: circuitBreaker ? false : consecutiveFailures < 3,
+      consecutive_failures: consecutiveFailures,
+      error: errorMessage,
+      windows_hint: winHint,
+      artifacts: {
+        job_dir: jobDir,
+        result_file: resultFile,
+        turn_patch_file: turn_patch ? patchFile : null,
+        progress_log: progressFile,
+        reasoning_file: reasoningFile,
+        structured_file: fs.existsSync(structuredFile) ? structuredFile : null,
+        summary_file: summaryFile,
+      },
+      takeover_command: driver.takeover(selectedBin.path, activeThreadId, workingCwd),
+    };
+
+    writeJsonAtomic(summaryFile, summary);
+    writeProgress(`[done] status=${meta.status} duration=${Math.round(durationMs / 1000)}s cache=${measured.turn?.cache_hit_rate_pct ?? 'n/a'}%`);
+    writeJsonAtomic(metaFile, { ...meta, updated_at: new Date().toISOString() });
+    printJson(compactResult(summary));
+    process.exitCode = overallOk ? 0 : 1;
+  } catch (err) {
+    if (worktreeInfo && !codexSpawned) {
+      try {
+        await removeIsolatedWorktree(initialCwd, worktreeInfo.worktreeDir, { force: true });
+      } catch {
+        // Best-effort cleanup.
+      }
+    }
+    if (meta) {
+      const failed = { ok: false, job_id: jobId, status: 'failed', error: err.message };
+      try {
+        writeJsonAtomic(summaryFile, failed);
+      } finally {
+        writeJsonAtomic(metaFile, { ...meta, ...failed, phase: 'done', updated_at: new Date().toISOString() });
+      }
+    }
+    throw err;
+  } finally {
+    try {
+      await closeLogs();
+    } finally {
+      process.off('SIGINT', onSignal);
+      process.off('SIGTERM', onSignal);
+      repoLock?.release();
+      sessionLock?.release();
+    }
+  }
+}
+
+async function cmdInspect(positionals, flags) {
+  const jobId = positionals[0];
+  if (!jobId) fail('Usage: node suhelm.mjs inspect <job_id> [--section last_message|reasoning|turn_diff|events|progress|summary|structured] [--offset 0] [--max-chars 60000]');
+  const runsHome = resolveRunsHome();
+  const jobDir = path.join(runsHome, 'jobs', path.basename(jobId));
+  if (!fs.existsSync(jobDir)) fail(`Job directory not found: ${jobDir}`);
+
+  const section = String(flags.section || 'last_message').toLowerCase();
+  const sectionFiles = {
+    last_message: 'result.md',
+    reasoning: 'reasoning.md',
+    turn_diff: 'turn.patch',
+    events: 'events.jsonl',
+    progress: 'progress.log',
+    summary: 'summary.json',
+    structured: 'structured.json',
+  };
+  const fileName = sectionFiles[section];
+  if (!fileName) fail(`Unknown --section "${section}". Allowed: ${Object.keys(sectionFiles).join(', ')}`);
+
+  const target = path.join(jobDir, fileName);
+  if (!fs.existsSync(target)) {
+    printJson({ ok: true, job_id: jobId, section, exists: false, content: '' });
+    return;
+  }
+  const raw = fs.readFileSync(target, 'utf8');
+  const page = paginateText(raw, flags.offset || 0, flags['max-chars'] || 60_000);
+  printJson({ ok: true, job_id: jobId, section, file: target, ...page });
+}
+
+async function cmdSessions(flags) {
+  const runsHome = resolveRunsHome();
+  const provider = String(flags.provider || 'codex').trim().toLowerCase();
+  if (flags.reset) {
+    const cwd = safeRealpath(expandHome(String(flags.cwd || process.cwd())));
+    const git = await probeGitRoot(cwd);
+    const root = git.root || cwd;
+    const slot = String(flags.slot || 'default').trim();
+    const key = makeSessionKey(root, provider, slot);
+    const legacyKey = makeLegacySessionKey(root, slot);
+    let removed = false;
+    const lock = acquireSessionLock(runsHome, key);
+    try {
+      updateSessions(runsHome, (all) => {
+        if (Object.hasOwn(all, key)) {
+          delete all[key];
+          removed = true;
+        }
+        if (provider === 'codex' && Object.hasOwn(all, legacyKey)) {
+          delete all[legacyKey];
+          removed = true;
+        }
+      });
+    } finally {
+      lock.release();
+    }
+    printJson({ ok: true, action: 'reset', repo_root: root, provider, slot, removed });
+    return;
+  }
+
+  const all = loadSessions(runsHome);
+  let entries = Object.values(all);
+  if (flags.provider) {
+    entries = entries.filter((e) => (e.provider || 'codex') === provider);
+  }
+  if (flags.cwd) {
+    const cwd = safeRealpath(expandHome(String(flags.cwd)));
+    const git = await probeGitRoot(cwd);
+    const targetNorm = normalizePathKey(git.root || cwd);
+    entries = entries.filter((e) => normalizePathKey(e.repoRoot || e.cwd || '') === targetNorm);
+  }
+  entries.sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
+  printJson({ ok: true, count: entries.length, sessions: entries });
+}
+
+async function cmdWorktree(positionals, flags) {
+  const action = positionals[0] || 'list';
+  const cwd = safeRealpath(expandHome(String(flags.cwd || process.cwd())));
+  if (action === 'list') {
+    const worktrees = await listOrchestratorWorktrees(cwd);
+    printJson({ ok: true, worktrees });
+    return;
+  }
+  if (action === 'remove') {
+    const target = positionals[1];
+    if (!target) fail('Usage: node suhelm.mjs worktree remove <worktree_path> [--cwd <repo>] [--force]');
+    try {
+      const res = await removeIsolatedWorktree(cwd, target, { force: Boolean(flags.force) });
+      printJson({ ok: true, ...res });
+    } catch (err) {
+      fail(err.message);
+    }
+    return;
+  }
+  fail(`Unknown worktree subcommand: ${action}. Use list or remove.`);
+}
+
+function cmdConfig(positionals) {
+  const action = positionals[0] || 'show';
+  const runsHome = resolveRunsHome();
+  const { config, configPath, exists } = loadUserConfig(runsHome);
+
+  if (action === 'show') {
+    printJson({ ok: true, path: configPath, exists, config });
+    return;
+  }
+  if (action === 'init') {
+    if (!exists) {
+      writeJsonAtomic(configPath, DEFAULT_USER_CONFIG);
+    }
+    printJson({ ok: true, path: configPath, created: !exists, config: loadUserConfig(runsHome).config });
+    return;
+  }
+  if (action === 'set') {
+    const key = positionals[1];
+    const rawVal = positionals[2];
+    if (!key || rawVal === undefined) {
+      fail('Usage: node suhelm.mjs config set <dotted.key> <value>');
+    }
+    const existing = readJsonStrictForUpdate(configPath, structuredClone(DEFAULT_USER_CONFIG));
+    const parts = key.split('.');
+    let cursor = existing;
+    for (let i = 0; i < parts.length - 1; i++) {
+      if (!cursor[parts[i]] || typeof cursor[parts[i]] !== 'object') cursor[parts[i]] = {};
+      cursor = cursor[parts[i]];
+    }
+    let parsedVal = rawVal;
+    if (rawVal === 'null') parsedVal = null;
+    else if (rawVal === 'true') parsedVal = true;
+    else if (rawVal === 'false') parsedVal = false;
+    else if (/^\d+$/.test(rawVal)) parsedVal = Number(rawVal);
+    cursor[parts.at(-1)] = parsedVal;
+    writeJsonAtomic(configPath, existing);
+    printJson({ ok: true, path: configPath, key, value: parsedVal });
+    return;
+  }
+  fail(`Unknown config subcommand: ${action}. Use show, init, or set.`);
+}
+
+function cmdGc(flags) {
+  const count = (key, fallback) => {
+    const value = flags[key] ?? fallback;
+    if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value))) {
+      throw new Error(`--${key} must be a finite non-negative integer`);
+    }
+    return Number(value);
+  };
+  const keep = count('keep', 30);
+  const maxAgeMs = count('days', 14) * 86_400_000;
+  const runsHome = resolveRunsHome();
+  const jobsDir = path.join(runsHome, 'jobs');
+  if (!fs.existsSync(jobsDir)) {
+    printJson({ ok: true, removed: 0, kept: 0 });
+    return;
+  }
+  const sessions = loadSessions(runsHome);
+  const protectedIds = new Set(Object.values(sessions).map((s) => s.lastJobId).filter(Boolean));
+
+  const jobs = fs.readdirSync(jobsDir, { withFileTypes: true }).filter((d) => d.isDirectory());
+  const entries = jobs
+    .map((d) => {
+      const full = path.join(jobsDir, d.name);
+      const file = path.join(full, 'meta.json');
+      if (!fs.lstatSync(file, { throwIfNoEntry: false })?.isFile()) return null;
+      const meta = readJsonSoft(file, null);
+      if (meta?.job_id !== d.name || !['completed', 'failed'].includes(meta.status)) return null;
+      const stat = fs.statSync(full);
+      return { id: d.name, full, mtimeMs: stat.mtimeMs };
+    })
+    .filter(Boolean)
+    .sort((a, b) => b.mtimeMs - a.mtimeMs);
+
+  let removed = 0;
+  const now = Date.now();
+  for (let i = 0; i < entries.length; i++) {
+    const item = entries[i];
+    if (i < keep) continue;
+    if (protectedIds.has(item.id)) continue;
+    if (maxAgeMs > 0 && now - item.mtimeMs < maxAgeMs) continue;
+    fs.rmSync(item.full, { recursive: true, force: true });
+    removed += 1;
+  }
+  printJson({ ok: true, removed, kept: jobs.length - removed });
+}
+
+export async function runCli(argv = process.argv.slice(2)) {
+  const [sub, ...rest] = argv;
+  if (!sub || sub === 'help' || sub === '-h' || sub === '--help') {
+    showHelp();
+    return;
+  }
+  const { positionals, flags } = parseArgv(rest);
+  if (flags.help) {
+    showHelp();
+    return;
+  }
+
+  switch (sub) {
+    case 'doctor':
+      await cmdDoctor(flags);
+      break;
+    case 'run':
+      await cmdRun(flags);
+      break;
+    case 'inspect':
+      await cmdInspect(positionals, flags);
+      break;
+    case 'sessions':
+      await cmdSessions(flags);
+      break;
+    case 'worktree':
+      await cmdWorktree(positionals, flags);
+      break;
+    case 'config':
+      cmdConfig(positionals);
+      break;
+    case 'gc':
+      cmdGc(flags);
+      break;
+    default:
+      fail(`Unknown subcommand "${sub}". Run with --help.`);
+  }
+}
+
+const isEntrypoint = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isEntrypoint) {
+  runCli().catch((err) => {
+    printJson({ ok: false, error: err.message || String(err), ...err.extra });
+    process.exitCode = 1;
+  });
+}

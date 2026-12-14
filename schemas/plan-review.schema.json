@@ -1,0 +1,48 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "AdversarialPlanReview",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "verdict",
+    "summary",
+    "risks",
+    "missing_prerequisites",
+    "suggested_amendments"
+  ],
+  "properties": {
+    "verdict": {
+      "type": "string",
+      "enum": ["APPROVE", "REQUEST_CHANGES", "BLOCK"]
+    },
+    "summary": {
+      "type": "string",
+      "description": "Direct verdict on architectural soundness and readiness for execution."
+    },
+    "risks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["severity", "area", "description", "mitigation"],
+        "properties": {
+          "severity": {
+            "type": "string",
+            "enum": ["P0", "P1", "P2"]
+          },
+          "area": { "type": "string" },
+          "description": { "type": "string" },
+          "mitigation": { "type": "string" }
+        }
+      }
+    },
+    "missing_prerequisites": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "suggested_amendments": {
+      "type": "array",
+      "items": { "type": "string" }
+    }
+  }
+}

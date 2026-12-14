@@ -1,0 +1,84 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "AdversarialCodeAudit",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "verdict",
+    "summary",
+    "findings",
+    "checked_files",
+    "verification_gaps"
+  ],
+  "properties": {
+    "verdict": {
+      "type": "string",
+      "enum": ["APPROVE", "REQUEST_CHANGES", "BLOCK"],
+      "description": "Overall audit decision. BLOCK only for P0 correctness/security/data-loss defects."
+    },
+    "summary": {
+      "type": "string",
+      "description": "Concise conclusion-first executive summary of the audit."
+    },
+    "findings": {
+      "type": "array",
+      "description": "Concrete, falsifiable defects ordered by severity.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "severity",
+          "title",
+          "file",
+          "line",
+          "evidence",
+          "impact",
+          "recommended_fix"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Short identifier such as F-01."
+          },
+          "severity": {
+            "type": "string",
+            "enum": ["P0", "P1", "P2"]
+          },
+          "title": {
+            "type": "string"
+          },
+          "file": {
+            "type": "string",
+            "description": "Relative repository file path."
+          },
+          "line": {
+            "type": ["integer", "null"],
+            "description": "Approximate 1-based line number, or null if file-wide."
+          },
+          "evidence": {
+            "type": "string",
+            "description": "Concrete symbol, code behavior, or repro condition proving the issue."
+          },
+          "impact": {
+            "type": "string",
+            "description": "Real runtime, correctness, security, or data-integrity consequence."
+          },
+          "recommended_fix": {
+            "type": "string",
+            "description": "Minimal, actionable fix."
+          }
+        }
+      }
+    },
+    "checked_files": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "verification_gaps": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Concrete behaviors or runtime paths that could not be verified statically."
+    }
+  }
+}
