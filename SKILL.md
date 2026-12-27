@@ -80,13 +80,12 @@ node "$HOME\.gemini\config\skills\SuHelm\scripts\suhelm.mjs" doctor
 - 不得修改的边界（同时传 `--allowed-path` 供原生 Git 越界审计）；
 - 可观测验收条件（`--acceptance`）与真实环境验证命令（`--verify-cmd`，可写 `dev` 模式下默认会由外层宿主机在 Worker 完成后**独立重跑验证**，不盲信口头报绿）。
 
-### Step 2：后台异步派发，严禁轮询
+### Step 2：后台异步派发，严禁轮询，且必须返回精确查看指令
 调用 `run_command` 启动 `suhelm.mjs run`：
-- **作为 `run_command` 前台命令启动并传 `WaitMsBeforeAsync: 500`**（不要设 `IsDaemon: true`，也不要套 `Start-Process` / `start` / `&` 脱离宿主；完成回调依赖当前宿主会话存活）；
+- **作为 `run_command` 前台命令启动并传 `WaitMsBeforeAsync: 2000`**（约 2 秒即可在工具返回的 `Log output` 中拿到 `suhelm.mjs` 打印到 `stderr` 的精确 `job_id` 与单任务查看指令，同时不要设 `IsDaemon: true`，也不要套 `Start-Process` / `start` / `&` 脱离宿主；完成回调依赖当前宿主会话存活）；
 - **务必省略 `NotificationTimeoutSeconds`**（不设盲定时打扰）；
-- 启动后**直接结束本轮工具调用**（不要循环 `manage_task` 轮询状态，也不要 `sleep`）。系统会在 `suhelm.mjs` 退出时自动唤醒你，并将终态紧凑 JSON 注入上下文！
-- 若用户想实时围观进度，告知其在旁路终端运行：
-  `node "$HOME/.gemini/config/skills/SuHelm/scripts/watch.mjs" --bell`
+- **必须向用户返回本窗口对应的精确查看指令**：收到 `run_command` 进入后台的返回后，直接把 `Log output` 中 `[suhelm] job=<job_id> watch: ...` 后的精确命令原样贴给用户（例如 `node "C:\Users\...\watch.mjs" <job_id> --bell`），避免多反重力窗口并行调用时串台；若极少数冷启动 2 秒内尚未刷出 `job_id`，则贴出按当前项目/槽位精准筛选的指令 `node "$HOME/.gemini/config/skills/SuHelm/scripts/watch.mjs" --cwd "<项目目录或名称>" --slot "<slot>" --bell`（另可用 `--list` 列举或 `--all` 多窗口同屏看板）；
+- 发出该回复后**直接结束本轮工具调用**（不要循环 `manage_task` 轮询状态，也不要 `sleep`）。系统会在 `suhelm.mjs` 退出时自动唤醒你，并将终态紧凑 JSON 注入上下文！
 
 示例（Windows PowerShell 5.1）：
 ```powershell

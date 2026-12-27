@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
@@ -7,7 +7,7 @@ import { classifyCodexError } from '../scripts/drivers/codex-common.mjs';
 import { acquireFileLock, hashKey } from '../scripts/format-utils.mjs';
 import { auditTurnChanges, captureWorkspaceSnapshot, chunkPathspecs } from '../scripts/git-audit.mjs';
 import { classifyVerifyFailure, decodeProcessOutput, runHostVerifyCommand, selectVerifyShell, terminateProcessTree } from '../scripts/platform.mjs';
-import { fixture, json, read, windows, write } from './helpers.mjs';
+import { fixture, json, read, runner, watcher, windows, write } from './helpers.mjs';
 
 const audit = { verdict: 'APPROVE', summary: 'ok', findings: [], checked_files: [], verification_gaps: [] };
 
@@ -906,4 +906,80 @@ test('R3-E: turnId isolation on coalesced chunks, final_answer beats unphased tu
   assert.equal(hugeErr.ok, false);
   assert.equal(hugeErr.callback_compacted, true);
   assert.ok(Buffer.byteLength(`${JSON.stringify(hugeErr, null, 2)}\n`, 'utf8') <= 32_000);
+});
+
+test('watch & startup banner: suhelm emits exact watch command to stderr while keeping stdout pure JSON, and watch supports --list/--all/--cwd/--slot/suffix filtering', (t) => {
+  const { dir, cwd, home, env } = fixture(t);
+
+  // 1. suhelm.mjs run prints exact single-job watch command to stderr without polluting stdout JSON.
+  const proc = spawnSync(process.execPath, [runner, 'run', '--prompt', 'hello', '--cwd', cwd, '--ephemeral'], {
+    cwd,
+    env: { ...env, MOCK_OPTIONS: JSON.stringify({}) },
+    timeout: 20_000,
+    windowsHide: true,
+    encoding: 'utf8',
+  });
+  assert.equal(proc.status, 0, proc.stderr);
+  const parsed = JSON.parse(proc.stdout);
+  assert.equal(parsed.ok, true);
+  assert.ok(parsed.watch_command.includes(parsed.job_id));
+  assert.ok(proc.stderr.includes(`[suhelm] job=${parsed.job_id} watch: ${parsed.watch_command}`));
+
+  // 2. Multi-window watch filtering (--list, --all, --cwd, --slot, suffix match, ambiguous suffix).
+  const jobsDir = path.join(home, 'jobs');
+  const repoA = path.join(dir, 'ProjAlpha');
+  const repoB = path.join(dir, 'ProjBeta');
+  fs.mkdirSync(repoA, { recursive: true });
+  fs.mkdirSync(repoB, { recursive: true });
+  const jA = '20261227-210001-dev-aaa111';
+  const jB = '20261227-210002-audit-bbb222';
+  const jC = '20261227-210003-dev-bbb999';
+  write(path.join(jobsDir, jA, 'meta.json'), {
+    job_id: jA, status: 'running', phase: 'editing', mode: 'dev', slot: 'alpha',
+    cwd: repoA, repo_root: repoA, pid: process.pid, started_at: new Date().toISOString(),
+    thread_title: '[dev] Alpha task', current_activity: 'editing a.ts',
+  });
+  write(path.join(jobsDir, jB, 'meta.json'), {
+    job_id: jB, status: 'running', phase: 'thinking', mode: 'audit', slot: 'beta',
+    cwd: repoB, repo_root: repoB, pid: process.pid, started_at: new Date().toISOString(),
+    thread_title: '[audit] Beta review', current_activity: 'reading b.ts',
+  });
+  write(path.join(jobsDir, jC, 'meta.json'), {
+    job_id: jC, status: 'completed', phase: 'done', mode: 'dev', slot: 'gamma',
+    cwd: repoA, repo_root: repoA, pid: process.pid, started_at: new Date().toISOString(),
+  });
+  // Make jA newer than jB so naive latest-job watch would pick jA.
+  const tOld = new Date(Date.now() - 5000);
+  const tNew = new Date();
+  fs.utimesSync(path.join(jobsDir, jB), tOld, tOld);
+  fs.utimesSync(path.join(jobsDir, jA), tNew, tNew);
+
+  const runWatch = (wArgs) => spawnSync(process.execPath, [watcher, ...wArgs], {
+    cwd, env, timeout: 10_000, windowsHide: true, encoding: 'utf8',
+  });
+
+  const listOut = runWatch(['--list']);
+  assert.equal(listOut.status, 0, listOut.stderr);
+  assert.match(listOut.stdout, new RegExp(jA));
+  assert.match(listOut.stdout, new RegExp(jB));
+  assert.match(listOut.stdout, /watch: node "/);
+
+  const allOut = runWatch(['--all', '--once']);
+  assert.equal(allOut.status, 0, allOut.stderr);
+  assert.match(allOut.stdout, /2 running/);
+  assert.match(allOut.stdout, /ProjAlpha/);
+  assert.match(allOut.stdout, /ProjBeta/);
+
+  const cwdPick = runWatch(['--cwd', 'ProjBeta', '--once']);
+  assert.match(cwdPick.stdout, new RegExp(`Watching ${jB}`));
+
+  const slotPick = runWatch(['--slot', 'beta', '--once']);
+  assert.match(slotPick.stdout, new RegExp(`Watching ${jB}`));
+
+  const suffixPick = runWatch(['bbb222', '--once']);
+  assert.match(suffixPick.stdout, new RegExp(`Watching ${jB}`));
+
+  const ambig = runWatch(['bbb', '--once']);
+  assert.equal(ambig.status, 1);
+  assert.match(ambig.stderr, /Ambiguous job id/);
 });

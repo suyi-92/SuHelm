@@ -152,6 +152,10 @@ function compactSessionEntry(entry) {
   return changed;
 }
 
+function formatWatchCommand(watchScriptPath, jobId) {
+  return `node "${watchScriptPath}" ${jobId} --bell`;
+}
+
 const DEV_CHARTER = [
   '[Executor Charter]',
   '- You are paired 1:1 with the lead architect/orchestrator. Execute the requested scope end-to-end in this turn.',
@@ -1416,6 +1420,7 @@ async function cmdRun(flags) {
 
     const startedAtIso = new Date().toISOString();
     const startedMs = Date.now();
+    const watchCommand = formatWatchCommand(path.join(__dirname, 'watch.mjs'), jobId);
     ensureDir(jobDir);
     meta = {
       job_id: jobId,
@@ -1440,6 +1445,7 @@ async function cmdRun(flags) {
       resumed: Boolean(resumeThreadId),
       thread_id: resumeThreadId,
       thread_title: prepared.title || null,
+      watch_command: watchCommand,
       pid: process.pid,
       started_at: startedAtIso,
       updated_at: startedAtIso,
@@ -1458,6 +1464,8 @@ async function cmdRun(flags) {
       }
     };
     writeJsonAtomic(metaFile, meta);
+    // Print exact single-job watch command to stderr immediately on launch (never touches stdout JSON).
+    process.stderr.write(`[suhelm] job=${jobId} watch: ${watchCommand}\n`);
 
     writeProgress(
       `start job=${jobId} mode=${mode} worker=${driver.id} bin=${path.basename(selectedBin.path)}(${selectedBin.version || '?'}) model=${meta.model} effort=${meta.effort} sandbox=${meta.sandbox} resumed=${meta.resumed}`,
@@ -2194,6 +2202,7 @@ async function cmdRun(flags) {
         structured_file: fs.existsSync(structuredFile) ? structuredFile : null,
         summary_file: summaryFile,
       },
+      watch_command: watchCommand,
       takeover_command: threadHasPersistedRollout ? driver.takeover(selectedBin.path, activeThreadId, workingCwd) : null,
     };
 

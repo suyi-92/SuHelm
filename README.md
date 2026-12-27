@@ -42,10 +42,19 @@ node ~/.gemini/config/skills/SuHelm/scripts/suhelm.mjs doctor
 - 续跑与隔离：同一任务返修直接说「按刚才接受的意见继续修」，会自动复用上次的会话；需要切新主题、匿名盲审（不进桌面侧边栏）或在独立 worktree 里试改，顺口提一句即可。
 - 临时指定参数：可以随时指定二进制来源、模型、推理强度或侧边栏标题，比如「用 Desktop 版 Codex、`high` 强度，标题叫『修复导出内存泄漏』」。
 
-如果任务跑得比较久，想在旁边实时看执行了哪些命令、改了哪些文件或子代理状态，开一个终端跑：
+如果任务跑得比较久，想在旁边实时看执行了哪些命令、改了哪些文件或子代理状态：每次派单时主控会直接给出该窗口对应的精确单任务查看指令（带唯一 `job_id`），也可以在终端用下面几种方式按需定位或总览多窗口任务：
 
 ```bash
-node ~/.gemini/config/skills/SuHelm/scripts/watch.mjs --bell
+# 精确盯住某一个任务（支持完整 job_id 或唯一后缀简写）
+node ~/.gemini/config/skills/SuHelm/scripts/watch.mjs <job_id> --bell
+
+# 多窗口并行时：列出全部在跑任务（含对应精确指令），或开同屏总览看板
+node ~/.gemini/config/skills/SuHelm/scripts/watch.mjs --list
+node ~/.gemini/config/skills/SuHelm/scripts/watch.mjs --all --bell
+
+# 按项目目录 / 槽位筛选（或直接跑 --bell 在多任务时按编号秒选）
+node ~/.gemini/config/skills/SuHelm/scripts/watch.mjs --cwd TSMesh --bell
+node ~/.gemini/config/skills/SuHelm/scripts/watch.mjs --here --bell
 ```
 
 ## 几个关键机制
@@ -126,3 +135,16 @@ node --test tests/*.test.mjs
 ```
 
 </details>
+
+## 升级与修复旧版 SuHelm
+
+如果本机之前已经装过旧版 SuHelm（可能存在历史日志暴涨、`sessions.json` 臃肿、残留死锁或孤儿 `running` 任务），直接把下面这段话发给 Antigravity 即可自动完成更新、体检与安全清理：
+
+```text
+请帮我把本机的 SuHelm（默认位于 ~/.gemini/config/skills/SuHelm）升级到 https://github.com/suyi-92/SuHelm.git 的最新 main，并修复清理旧版遗留状态：
+1. 先检查技能目录的 Git 状态与当前提交：若工作树干净则执行 git pull --ff-only origin main；若有未提交修改或原本不是 Git 仓库，先告诉我差异/备份后再更新到最新 main，不要直接覆盖我的自定义改动。
+2. 更新完成后运行 node scripts/suhelm.mjs doctor 与 node --test tests/*.test.mjs，确认本机 Codex 环境与全量回归测试通过。
+3. 检查 ~/.suhelm/locks/ 中每个锁文件的 PID，只清理已确认退出的死进程残留锁，严禁删除当前仍在运行的任务锁。
+4. 先用 node scripts/suhelm.mjs gc --keep 30 --days 14 --max-mb 1024 --prune-sessions --dry-run 预演，再执行正式清理（收口死 PID 孤儿任务、压缩历史膨胀的 sessions.json 脏文件列表，并将 ~/.suhelm/jobs 体积收敛到 1024 MB 预算内，同时保留受保护会话的摘要与补丁）。
+5. 最后汇报：更新前后提交 SHA、doctor 与测试结果、清理的死锁/孤儿数，以及 ~/.suhelm/jobs 与 sessions.json 清理前后的体积对比。
+```
