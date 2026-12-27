@@ -245,8 +245,11 @@ export function decodeProcessOutput(buf) {
     return buf.subarray(2).toString('utf16le').replace(/\0/g, '');
   }
   if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) {
-    const swapped = Buffer.from(buf.subarray(2));
-    if (swapped.length >= 2) swapped.swap16();
+    const body = buf.subarray(2);
+    const evenLen = body.length - (body.length & 1);
+    if (evenLen < 2) return '';
+    const swapped = Buffer.from(body.subarray(0, evenLen));
+    swapped.swap16();
     return swapped.toString('utf16le').replace(/\0/g, '');
   }
   if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
@@ -285,6 +288,7 @@ export function decodeProcessOutput(buf) {
 function stripQuotedSegments(command) {
   let out = '';
   let quote = null;
+  const isWin = process.platform === 'win32';
   const str = String(command || '');
   for (let i = 0; i < str.length; i++) {
     const ch = str[i];
@@ -293,7 +297,11 @@ function stripQuotedSegments(command) {
         i++;
         continue;
       }
-      if (quote === '"' && (ch === '`' || ch === '\\') && i + 1 < str.length) {
+      if (quote === '"' && ch === '"' && str[i + 1] === '"') {
+        i++;
+        continue;
+      }
+      if (quote === '"' && (ch === '`' || (!isWin && ch === '\\')) && i + 1 < str.length) {
         i++;
         continue;
       }
@@ -344,11 +352,13 @@ export function classifyVerifyFailure(shell, exitCode, timedOut, outputText, std
   if (timedOut) return 'timeout';
   if (exitCode === 0) return null;
   const diag = String(stderrText || outputText || '');
-  if (
-    (shell === 'powershell' || shell === 'pwsh') &&
-    /(?:FullyQualifiedErrorId\s*:\s*(?:InvalidEndOfLine|TerminatorExpectedAtEndOfString|MissingEndCurlyBrace|UnexpectedToken|MissingExpressionAfterToken)|^\s*ParserError\s*:|\bInvalidEndOfLine\b|\bTerminatorExpectedAtEndOfString\b|\bMissingEndCurlyBrace\b|\bUnexpectedToken\b|\(call:String\)\s*\[\],\s*CommandNotFoundException|The token '&&' is not a valid statement separator|标记“&&”不是此版本中的有效语句分隔符)/im.test(diag)
-  ) {
-    return 'shell_syntax_error';
+  if (shell === 'powershell' || shell === 'pwsh') {
+    const hasExplicitPsSyntax = /(?:FullyQualifiedErrorId\s*:\s*(?:InvalidEndOfLine|TerminatorExpectedAtEndOfString|MissingEndCurlyBrace|UnexpectedToken|MissingExpressionAfterToken)|^\s*ParserError\s*:|\(call:String\)\s*\[\],\s*CommandNotFoundException|The token '&&' is not a valid statement separator|标记“&&”不是此版本中的有效语句分隔符)/im.test(diag);
+    const hasPsContext = /(?:FullyQualifiedErrorId\s*:|CategoryInfo\s*:|At line:\d+|所在位置\s+行:\d+|Line\s*\|\s*$)/im.test(diag);
+    const hasPsTokenErr = /\b(?:InvalidEndOfLine|TerminatorExpectedAtEndOfString|MissingEndCurlyBrace|UnexpectedToken)\b/.test(diag);
+    if (hasExplicitPsSyntax || (hasPsContext && hasPsTokenErr)) {
+      return 'shell_syntax_error';
+    }
   }
   return 'test_failed';
 }
@@ -425,9 +435,18 @@ export function runHostVerifyCommand(command, cwd, timeoutMs = 600_000, extraEnv
       resolve(result);
     };
 
+    const safeDecode = (chunks) => {
+      const combined = Buffer.concat(chunks);
+      try {
+        return decodeProcessOutput(combined).trimEnd();
+      } catch {
+        return combined.toString('utf8').replace(/\0/g, '').trimEnd();
+      }
+    };
+
     const mergeOutput = (extra = '') => {
-      const out = decodeProcessOutput(Buffer.concat(stdoutChunks)).trimEnd();
-      const err = decodeProcessOutput(Buffer.concat(stderrChunks)).trimEnd();
+      const out = safeDecode(stdoutChunks);
+      const err = safeDecode(stderrChunks);
       return [out, err, extra].filter(Boolean).join('\n--- stderr ---\n');
     };
 
@@ -484,7 +503,7 @@ export function runHostVerifyCommand(command, cwd, timeoutMs = 600_000, extraEnv
     });
 
     child.on('close', (code) => {
-      const stderrDecoded = decodeProcessOutput(Buffer.concat(stderrChunks)).trimEnd();
+      const stderrDecoded = safeDecode(stderrChunks);
       const merged = mergeOutput();
       const outputTail = merged.length > 4000 ? `...(truncated)\n${merged.slice(-4000)}` : merged;
       const passed = !timedOut && !signal?.aborted && code === 0;

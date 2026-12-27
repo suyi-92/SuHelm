@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import { classifyCodexError } from '../scripts/drivers/codex-common.mjs';
-import { acquireFileLock } from '../scripts/format-utils.mjs';
+import { acquireFileLock, hashKey } from '../scripts/format-utils.mjs';
 import { auditTurnChanges, captureWorkspaceSnapshot, chunkPathspecs } from '../scripts/git-audit.mjs';
 import { classifyVerifyFailure, decodeProcessOutput, runHostVerifyCommand, selectVerifyShell, terminateProcessTree } from '../scripts/platform.mjs';
 import { fixture, json, read, windows, write } from './helpers.mjs';
@@ -246,7 +246,7 @@ test('P1-5: sessions.json caps dirty files, gc reconciles dead orphans & prunes 
   // Lock must recover when process identity proves PID reuse (mismatched exe / createdMs before process start).
   const reusedLock = path.join(home, 'reused-pid.lock');
   write(reusedLock, { pid: process.ppid, processName: 'completely-different-proc.exe', token: 'reused', createdMs: Date.now() - 120_000 });
-  const got = acquireFileLock(reusedLock, { waitMs: 50, staleMs: 60_000 });
+  const got = acquireFileLock(reusedLock, { waitMs: 3000, staleMs: 60_000 });
   got.release();
   assert.equal(fs.existsSync(reusedLock), false);
 });
@@ -412,13 +412,16 @@ test('F-03 & F-06 & F-07: read-only guard fails unconfirmed sibling edit, blocks
   assert.equal(skipped.host_verify_skipped, true);
   assert.equal(skipped.deliverable_ok, false);
 
-  // dev --sandbox inherit when app-server actually returns readOnly must skip writable host_verify.
+  // dev --sandbox inherit when app-server actually returns readOnly must skip writable host_verify
+  // AND mark host_verify_skipped=true, deliverable_ok=false (F-06/R-03).
   const verifyLeak = windows ? 'Set-Content -LiteralPath leak_ro.txt -Value bad' : 'echo bad > leak_ro.txt';
   const serverRo = run(['--backend=app-server', '--mode=dev', '--verify-cmd', verifyLeak, '--ephemeral'], {
     fake: { reportedSandbox: 'readOnly' },
   });
   assert.equal(serverRo.ok, true);
   assert.equal(serverRo.host_verify, null);
+  assert.equal(serverRo.host_verify_skipped, true);
+  assert.equal(serverRo.deliverable_ok, false);
   assert.equal(fs.existsSync(path.join(cwd, 'leak_ro.txt')), false);
 });
 
@@ -725,4 +728,182 @@ test('F-16 & F-19 & F-21 & F-23 & F-24: error classification boundaries, host_ve
   });
   assert.equal(nzAudit.ok, false);
   assert.equal(nzAudit.warnings.includes('schema_validation_failed'), false);
+});
+
+test('R3-A: UTF-16BE odd-byte safe decode, Windows trailing-backslash shell routing, and tightened PS syntax error match', async (t) => {
+  const { cwd } = fixture(t);
+  // R-10: Odd-length UTF-16BE BOM buffer must never throw ERR_INVALID_BUFFER_SIZE.
+  assert.equal(decodeProcessOutput(Buffer.from([0xfe, 0xff, 0x00, 0x41, 0x00])), 'A');
+  assert.equal(decodeProcessOutput(Buffer.from([0xfe, 0xff, 0x00])), '');
+  // F-20: Non-PowerShell UnexpectedToken (e.g. lark) must stay test_failed.
+  assert.equal(classifyVerifyFailure('powershell', 1, false, '', 'lark.exceptions.UnexpectedToken: unexpected input'), 'test_failed');
+  if (windows) {
+    // R-04: Trailing backslash inside Windows double-quoted path must NOT swallow closing quote.
+    assert.equal(selectVerifyShell('echo "C:\\work\\" && call echo success', 'auto').shell, 'cmd');
+    const res = await runHostVerifyCommand('echo "C:\\work\\" && call echo R3_WIN_OK', cwd, 10_000);
+    assert.equal(res.passed, true, res.outputTail);
+    assert.match(res.outputTail, /R3_WIN_OK/);
+  }
+});
+
+test('R3-B: strict positional & numeric CLI guards (worktree remove --force false, empty filters, negative timers)', (t) => {
+  const { invoke } = fixture(t);
+  assert.match(invoke(['worktree', 'remove', 'wt', '--force', 'false'], { code: 1 }).error, /Unexpected positional/);
+  assert.match(invoke(['sessions', '--prune', '--provider='], { code: 1 }).error, /Empty value for --provider/);
+  assert.match(invoke(['run', '--timeout=', '--prompt=hi'], { code: 1 }).error, /Empty value for --timeout/);
+  assert.match(invoke(['run', '--idle-timeout=-1', '--prompt=hi'], { code: 1 }).error, /--idle-timeout/);
+  assert.match(invoke(['run', '--max-repeat-fail=0', '--prompt=hi'], { code: 1 }).error, /--max-repeat-fail/);
+  assert.match(invoke(['run', '--verify-cmd=', '--prompt=hi'], { code: 1 }).error, /Empty value for --verify-cmd/);
+  assert.match(invoke(['run', '--slot', '--', '--prompt=hi'], { code: 1 }).error, /Missing value for --slot/);
+  assert.match(invoke(['run', '--slot', '-h', '--prompt=hi'], { code: 1 }).error, /Missing value for --slot/);
+});
+
+test('R3-C: own repoLock is not treated as external writer, empty sandbox object does not mask writable policy, and custom schema checks type/required', (t) => {
+  const { dir, init, seed, run } = fixture(t);
+  init();
+  seed({ 'src/a.txt': '1\n' });
+
+  // R-02: dev --sandbox inherit acquires own repoLock; if server enforces readOnly and worker mutates cwd, must fail read_only_workspace_mutated.
+  const ownLockRo = run(['--backend=app-server', '--mode=dev', '--ephemeral'], {
+    code: 1,
+    fake: { reportedSandbox: 'readOnly', files: { 'src/a.txt': 'mutated\n' } },
+  });
+  assert.equal(ownLockRo.ok, false);
+  assert.ok(ownLockRo.warnings.includes('read_only_workspace_mutated'));
+
+  // F-07: sandbox: {} must NOT short-circuit sandboxPolicy: { type: 'workspaceWrite' } in read-only mode.
+  seed({ 'src/a.txt': '1\n' });
+  const mixedSandbox = run(['--backend=app-server', '--mode=research', '--ephemeral'], {
+    code: 1,
+    fake: { extraThreadRes: { sandbox: {}, sandboxPolicy: { type: 'workspaceWrite' } } },
+  });
+  assert.equal(mixedSandbox.ok, false);
+  assert.match(mixedSandbox.error, /Sandbox escalation blocked/);
+
+  // F-24: Custom schema checks top-level type & required fields.
+  const customSchema = path.join(dir, 'custom-req.json');
+  write(customSchema, { type: 'object', required: ['answer'] });
+  const badCustom = run(['--backend=exec', '--output-schema', customSchema, '--ephemeral'], {
+    code: 1,
+    fake: { text: '{}' },
+  });
+  assert.equal(badCustom.error, 'schema_validation_failed');
+  assert.equal(badCustom.schema_validation_mode, 'custom_basic');
+  const okCustom = run(['--backend=exec', '--output-schema', customSchema, '--ephemeral'], {
+    fake: { text: '{"answer":"yes"}' },
+  });
+  assert.equal(okCustom.ok, true);
+  assert.equal(okCustom.schema_validation_mode, 'custom_basic');
+});
+
+test('R3-D: GC rejects corrupt session entries, protects legacy-key live locks, freezes pre-reconcile mtime, and startup orphan scan stays same-repo', (t) => {
+  const { dir, cwd, home, sessions, init, seed, run, invoke } = fixture(t);
+  init();
+  seed({ 'src/a.txt': '1\n' });
+  const jobs = path.join(home, 'jobs');
+
+  // F-04: Corrupt lastJobId array in sessions.json must fail closed in GC.
+  write(path.join(jobs, 'jkeep', 'meta.json'), { job_id: 'jkeep', status: 'completed' });
+  write(sessions, { bad: { threadId: 't', lastJobId: ['jkeep'] } });
+  assert.equal(invoke(['gc', '--keep=0', '--days=0', '--max-mb=1'], { code: 1 }).ok, false);
+  assert.equal(fs.existsSync(path.join(jobs, 'jkeep')), true);
+
+  // F-05: Legacy session key with active canonical lock must be skipped by sessions --prune.
+  const repoA = path.join(dir, 'repo-legacy-lock');
+  fs.mkdirSync(repoA, { recursive: true });
+  const normA = fs.realpathSync.native(repoA).replace(/\\/g, '/').replace(/\/+$/, '');
+  const normKey = windows ? normA.toLowerCase() : normA;
+  const legacyKey = `${hashKey(normKey)}:s1`;
+  const canonKey = `${hashKey(normKey)}:codex:s1`;
+  const canonLockPath = path.join(home, 'locks', `session-${hashKey(canonKey)}.lock`);
+  write(canonLockPath, { pid: process.pid, token: 'self-live', label: 'session', createdMs: Date.now() });
+  write(sessions, {
+    [legacyKey]: { sessionKey: legacyKey, provider: 'codex', repoRoot: repoA, slot: 's1', threadId: 't-old', updatedAt: '2020-01-01T00:00:00.000Z' },
+  });
+  const pruneLegacy = invoke(['sessions', '--prune', '--days=1']);
+  assert.equal(pruneLegacy.pruned, 0);
+  assert.equal(pruneLegacy.skipped_active, 1);
+  assert.equal(Object.hasOwn(json(sessions), legacyKey), true);
+  fs.rmSync(canonLockPath, { force: true });
+
+  // F-13: 30-day-old dead orphan vs 1-day-old completed job with --keep=1 --days=0 must delete the orphan, NOT the newer completed job.
+  fs.rmSync(jobs, { recursive: true, force: true });
+  write(sessions, {});
+  const oldOrph = path.join(jobs, '20261127-000001-dev-oldorp');
+  const newDone = path.join(jobs, '20261226-000001-dev-newdon');
+  write(path.join(oldOrph, 'meta.json'), { job_id: '20261127-000001-dev-oldorp', status: 'running', pid: 99999999 });
+  write(path.join(newDone, 'meta.json'), { job_id: '20261226-000001-dev-newdon', status: 'completed' });
+  const t30 = new Date(Date.now() - 30 * 86_400_000);
+  const t1 = new Date(Date.now() - 1 * 86_400_000);
+  fs.utimesSync(oldOrph, t30, t30);
+  fs.utimesSync(newDone, t1, t1);
+  const dryRes = invoke(['gc', '--keep=1', '--days=0', '--dry-run']);
+  const realRes = invoke(['gc', '--keep=1', '--days=0']);
+  assert.equal(dryRes.removed, 1);
+  assert.equal(realRes.removed, 1);
+  assert.equal(fs.existsSync(oldOrph), false);
+  assert.equal(fs.existsSync(newDone), true);
+  assert.equal(fs.existsSync(path.join(home, '.gc-trash')), false);
+
+  // R-05: Startup orphan scan must NOT touch another repo's orphan with same slot='default',
+  // and must NOT trust summary.json whose job_id mismatches.
+  const otherRepo = path.join(dir, 'other-repo');
+  fs.mkdirSync(otherRepo, { recursive: true });
+  const otherOrph = path.join(jobs, '20261227-999991-dev-other1');
+  const mismatchedSumOrph = path.join(jobs, '20261227-999992-dev-mism01');
+  write(path.join(otherOrph, 'meta.json'), { job_id: '20261227-999991-dev-other1', status: 'running', pid: 99999999, repo_root: otherRepo, slot: 'default' });
+  write(path.join(mismatchedSumOrph, 'meta.json'), { job_id: '20261227-999992-dev-mism01', status: 'running', pid: 99999999, repo_root: cwd, slot: 'default' });
+  write(path.join(mismatchedSumOrph, 'summary.json'), { ok: true, job_id: 'wrong-id', status: 'completed' });
+  assert.equal(run(['--ephemeral']).ok, true);
+  assert.equal(json(path.join(otherOrph, 'meta.json')).status, 'running');
+  assert.equal(json(path.join(mismatchedSumOrph, 'meta.json')).status, 'aborted');
+});
+
+test('R3-E: turnId isolation on coalesced chunks, final_answer beats unphased turn.items, exec large-chunk reconnect breaker, zero-value policy exclusion, and <=32KB emergency fallback', (t) => {
+  const { run, config } = fixture(t);
+
+  // F-19: JSON/kv false or 0 must NOT classify as policy_refusal.
+  assert.equal(classifyCodexError('{"policy_violation":0}'), null);
+  assert.equal(classifyCodexError('policy_violation=false'), null);
+
+  // F-17 + R-09: Coalesced old-turn turn/completed + usage are ignored; explicit final_answer is NOT overwritten by unphased draft in turn.items.
+  const isolated = run(['--backend=app-server', '--ephemeral'], {
+    fake: {
+      coalescedOldTurn: true,
+      text: 'EXPLICIT_FINAL',
+      completedItems: [{ type: 'agentMessage', text: 'UNPHASED_DRAFT_SHOULD_LOSE' }],
+    },
+  });
+  assert.equal(isolated.ok, true);
+  assert.equal(isolated.last_message, 'EXPLICIT_FINAL');
+  assert.equal(isolated.usage.input_tokens, 1000);
+
+  // R-08: >8KB split reconnect JSON chunks must NOT reset consecutiveReconnects; 3 chunks still trip reconnect_loop.
+  write(config, { maxConsecutiveReconnects: 3 });
+  const pad = 'r'.repeat(8500);
+  const splitBigReconnect = run(['--backend=exec', '--ephemeral'], {
+    code: 1,
+    fake: {
+      incomplete: true,
+      rawChunks: [
+        { data: `{"type":"error","message":"Reconnecting... 1/5 ${pad}` },
+        { delayMs: 20, data: '"}\n' },
+        { data: `{"type":"error","message":"Reconnecting... 2/5 ${pad}` },
+        { delayMs: 20, data: '"}\n' },
+        { data: `{"type":"error","message":"Reconnecting... 3/5 ${pad}` },
+        { delayMs: 20, data: '"}\n' },
+      ],
+    },
+  });
+  assert.equal(splitBigReconnect.ok, false);
+  assert.equal(splitBigReconnect.circuit_breaker, 'reconnect_loop');
+
+  // R-11: 40,000-char failure message must still serialize <= 32,000 UTF-8 bytes including trailing newline.
+  const hugeErr = run(['--backend=app-server', '--ephemeral'], {
+    code: 1,
+    fake: { fail: { message: 'E'.repeat(40_000) } },
+  });
+  assert.equal(hugeErr.ok, false);
+  assert.equal(hugeErr.callback_compacted, true);
+  assert.ok(Buffer.byteLength(`${JSON.stringify(hugeErr, null, 2)}\n`, 'utf8') <= 32_000);
 });

@@ -119,6 +119,7 @@ export function runCodexExecTurn({
     let loopBroken = false;
     let reconnectLoopBroken = false;
     let turnCompleted = false;
+    let turnFinalized = false;
     let activeThreadId = resumeSessionId || null;
     let lastProgressMs = Date.now();
     let reconnectEvents = 0;
@@ -209,6 +210,11 @@ export function runCodexExecTurn({
       }, 1500);
     };
 
+    const markTransportProgress = () => {
+      lastProgressMs = Date.now();
+      idleWarned = false;
+    };
+
     const markProgress = () => {
       lastProgressMs = Date.now();
       consecutiveReconnects = 0;
@@ -216,6 +222,7 @@ export function runCodexExecTurn({
     };
 
     const armPostTurnReaper = () => {
+      turnFinalized = true;
       clearBusinessTimers();
       const graceSec = effective.postTurnGraceSeconds > 0 ? effective.postTurnGraceSeconds : 5;
       if (!settled && !confirmationTimer && !postTurnTimer && graceSec > 0 && child?.pid) {
@@ -256,7 +263,7 @@ export function runCodexExecTurn({
           consecutiveReconnects += 1;
           lastReconnectError = msg.slice(0, 240);
           onEventError?.(msg);
-          if (maxConsecutiveReconnects > 0 && consecutiveReconnects >= maxConsecutiveReconnects && !turnCompleted) {
+          if (maxConsecutiveReconnects > 0 && consecutiveReconnects >= maxConsecutiveReconnects && !turnFinalized) {
             reconnectLoopBroken = true;
             onProgress?.(`[breaker] aborting after ${consecutiveReconnects} consecutive reconnect failures`);
             stopChild();
@@ -422,7 +429,7 @@ export function runCodexExecTurn({
         pendingLineBytes += chunk.length;
         const trimmedHead = pendingLineHead.trimStart();
         if ((trimmedHead && !trimmedHead.startsWith('{')) || pendingLineBytes >= 8192) {
-          markProgress();
+          markTransportProgress();
         }
       } else {
         const tail = str.slice(lastNl + 1);

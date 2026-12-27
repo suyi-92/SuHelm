@@ -782,32 +782,34 @@ export async function auditTurnChanges({
         if (stat.ok) audit.diff_stat = stat.stdout.trim();
         else auxErrors.push(stat.error);
       } else if (chunks.length > 1) {
+        const wanted = new Set(statFiles);
         let totalFiles = 0;
         let totalAdd = 0;
         let totalDel = 0;
         const lines = [];
-        for (const chunk of chunks) {
-          const ns = await runGit(root, [
-            'diff', '--numstat', '-z', '--no-ext-diff', '--no-textconv', before.baseline, '--',
-            ...chunk,
-          ]);
-          if (!ns.ok) {
-            auxErrors.push(ns.error);
-            break;
-          }
-          const tokens = ns.stdout.split('\0');
+        const parseNumstatZ = (rawText, filterSet = null) => {
+          const tokens = rawText.split('\0');
           for (let i = 0; i < tokens.length; i++) {
             const tok = tokens[i];
             if (!tok) continue;
-            const m = tok.match(/^(\d+|-)\t(\d+|-)\t(.*)$/);
-            if (!m) continue;
-            const [, aRaw, dRaw, namePart] = m;
+            const t1 = tok.indexOf('\t');
+            const t2 = t1 !== -1 ? tok.indexOf('\t', t1 + 1) : -1;
+            if (t1 <= 0 || t2 <= t1) continue;
+            const aRaw = tok.slice(0, t1);
+            const dRaw = tok.slice(t1 + 1, t2);
+            if ((aRaw !== '-' && !/^\d+$/.test(aRaw)) || (dRaw !== '-' && !/^\d+$/.test(dRaw))) continue;
+            const namePart = tok.slice(t2 + 1);
             let display = namePart;
-            if (!display && i + 2 < tokens.length) {
+            let matchesFilter = !filterSet;
+            if (!namePart && i + 2 < tokens.length) {
               const oldP = tokens[++i];
               const newP = tokens[++i];
               display = `${oldP} => ${newP}`;
+              if (filterSet) matchesFilter = filterSet.has(oldP) || filterSet.has(newP);
+            } else if (filterSet) {
+              matchesFilter = filterSet.has(namePart);
             }
+            if (!matchesFilter) continue;
             totalFiles += 1;
             if (aRaw === '-' || dRaw === '-') {
               lines.push(` ${display} | Bin`);
@@ -818,6 +820,27 @@ export async function auditTurnChanges({
               totalDel += d;
               lines.push(` ${display} | ${a + d} (+${a}/-${d})`);
             }
+          }
+        };
+        // Prefer a single full-repo streamed --numstat -z pass so cross-chunk renames stay globally accurate.
+        const fullNs = await runGitDiffStream(
+          root,
+          ['diff', '--numstat', '-z', '--no-ext-diff', '--no-textconv', before.baseline, '--'],
+          8 * 1024 * 1024,
+        );
+        if (fullNs.ok && !fullNs.truncated) {
+          parseNumstatZ(fullNs.content.toString('utf8'), wanted);
+        } else {
+          for (const chunk of chunks) {
+            const ns = await runGit(root, [
+              'diff', '--numstat', '-z', '--no-ext-diff', '--no-textconv', before.baseline, '--',
+              ...chunk,
+            ]);
+            if (!ns.ok) {
+              auxErrors.push(ns.error);
+              break;
+            }
+            parseNumstatZ(ns.stdout, null);
           }
         }
         if (totalFiles > 0) {

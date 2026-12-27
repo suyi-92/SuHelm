@@ -62,7 +62,7 @@ function reconcileOrphanJob(runsHome, jobId, { dryRun = false } = {}) {
 
   const existingSum = fs.existsSync(sumPath) ? readJsonSoft(sumPath, null) : null;
   const nowIso = new Date().toISOString();
-  if (existingSum && ['completed', 'failed', 'aborted'].includes(existingSum.status)) {
+  if (existingSum && existingSum.job_id === baseId && ['completed', 'failed', 'aborted'].includes(existingSum.status)) {
     writeJsonAtomic(metaPath, {
       ...meta,
       status: existingSum.status,
@@ -97,7 +97,7 @@ function reconcileOrphanJob(runsHome, jobId, { dryRun = false } = {}) {
   return true;
 }
 
-function reconcileOrphanJobsForScope(runsHome, { repoRoot = null, slot = null, maxScan = 60 } = {}) {
+function reconcileOrphanJobsForScope(runsHome, { repoRoot = null, maxScan = 200 } = {}) {
   const jobsDir = path.join(runsHome, 'jobs');
   if (!fs.existsSync(jobsDir)) return 0;
   let dirs;
@@ -106,22 +106,22 @@ function reconcileOrphanJobsForScope(runsHome, { repoRoot = null, slot = null, m
       .filter((d) => d.isDirectory())
       .map((d) => d.name)
       .sort()
-      .reverse()
-      .slice(0, maxScan);
+      .reverse();
   } catch {
     return 0;
   }
   const targetRepoNorm = repoRoot ? normalizePathKey(repoRoot) : null;
   let count = 0;
+  let scannedSameRepo = 0;
   for (const name of dirs) {
     const metaPath = path.join(jobsDir, name, 'meta.json');
     const meta = readJsonSoft(metaPath, null);
     if (!meta || meta.job_id !== name || meta.status !== 'running') continue;
     const metaRepo = meta.repo_root || meta.cwd;
-    const sameRepo = !targetRepoNorm || (metaRepo && normalizePathKey(metaRepo) === targetRepoNorm);
-    const sameSlot = !slot || meta.slot === slot;
-    if (!sameRepo && !sameSlot) continue;
+    if (targetRepoNorm && (!metaRepo || normalizePathKey(metaRepo) !== targetRepoNorm)) continue;
+    scannedSameRepo += 1;
     if (reconcileOrphanJob(runsHome, name)) count += 1;
+    if (scannedSameRepo >= maxScan) break;
   }
   return count;
 }
@@ -263,8 +263,8 @@ function parseArgv(argv, subcommand = null) {
       } else {
         if (i + 1 >= argv.length) throw new Error(`Missing value for --${name}`);
         const nextVal = argv[i + 1];
-        if (name !== 'extra-arg' && nextVal.startsWith('--') && nextVal.length > 2) {
-          throw new Error(`Missing value for --${name} (got flag "${nextVal}"). Use --${name}=... if the value starts with "--".`);
+        if (name !== 'extra-arg' && (nextVal === '--' || nextVal === '-h' || (nextVal.startsWith('--') && nextVal.length > 2))) {
+          throw new Error(`Missing value for --${name} (got flag "${nextVal}"). Use --${name}=... if the value starts with "-".`);
         }
         value = argv[++i];
       }
@@ -272,7 +272,11 @@ function parseArgv(argv, subcommand = null) {
       throw new Error(`Unknown short flag: ${arg}. Use --help.`);
     }
 
-    const nonEmptyFlags = new Set(['cwd', 'mode', 'slot', 'prompt-file', 'session', 'worker', 'backend', 'sandbox', 'verify-shell', 'schema', 'output-schema', 'section']);
+    const nonEmptyFlags = new Set([
+      'cwd', 'mode', 'slot', 'provider', 'prompt-file', 'session', 'worker', 'backend',
+      'sandbox', 'verify-cmd', 'verify-shell', 'schema', 'output-schema', 'section',
+      'timeout', 'verify-timeout', 'idle-timeout', 'max-brief-chars', 'max-repeat-fail',
+    ]);
     if (nonEmptyFlags.has(name) && !String(value).trim()) {
       throw new Error(`Empty value for --${name}`);
     }
@@ -444,6 +448,18 @@ function resolveEffectiveSettings({ mode, flags, userConfig }) {
   if (!validVerifyShells.has(verifyShell)) {
     throw new Error(`Invalid --verify-shell "${verifyShell}". Allowed: auto, pwsh, powershell, cmd, sh`);
   }
+  const idleTimeoutSeconds = Number(flags['idle-timeout'] ?? userConfig.idleTimeoutSeconds ?? 0);
+  if (!Number.isFinite(idleTimeoutSeconds) || idleTimeoutSeconds < 0 || idleTimeoutSeconds > MAX_SAFE_TIMER_SECONDS) {
+    throw new Error(`--idle-timeout must be 0 (disabled) or a number <= ${MAX_SAFE_TIMER_SECONDS} seconds`);
+  }
+  const maxBriefChars = Number(flags['max-brief-chars'] ?? userConfig.maxBriefChars ?? 6000);
+  if (!Number.isFinite(maxBriefChars) || maxBriefChars < 0) {
+    throw new Error('--max-brief-chars must be a finite non-negative number');
+  }
+  const maxRepeatFail = Number(flags['max-repeat-fail'] ?? userConfig.maxRepeatFail ?? 4);
+  if (!Number.isInteger(maxRepeatFail) || maxRepeatFail < 1) {
+    throw new Error('--max-repeat-fail must be a positive integer');
+  }
 
   return {
     driver,
@@ -461,9 +477,9 @@ function resolveEffectiveSettings({ mode, flags, userConfig }) {
     verifyTimeoutSeconds,
     verifyShell,
     strictScope: Boolean(flags['strict-scope']),
-    idleTimeoutSeconds: Number(flags['idle-timeout'] ?? userConfig.idleTimeoutSeconds ?? 0),
-    maxBriefChars: Number(flags['max-brief-chars'] ?? userConfig.maxBriefChars ?? 6000),
-    maxRepeatFail: Number(flags['max-repeat-fail'] ?? userConfig.maxRepeatFail ?? 4),
+    idleTimeoutSeconds,
+    maxBriefChars,
+    maxRepeatFail,
     maxConsecutiveReconnects: Number(userConfig.maxConsecutiveReconnects ?? 8),
     postTurnGraceSeconds: Number(userConfig.postTurnGraceSeconds ?? 20),
     useNoDaemonOnWindows: flags['no-daemon']
@@ -776,6 +792,30 @@ function summarizeLargeStructured(structured) {
   return preview;
 }
 
+function matchesBasicCustomSchema(value, schema) {
+  if (!schema || typeof schema !== 'object') return { checked: false, valid: true };
+  let checked = false;
+  if (schema.type !== undefined) {
+    checked = true;
+    const types = [schema.type].flat();
+    const actual = Array.isArray(value)
+      ? 'array'
+      : value === null
+        ? 'null'
+        : Number.isInteger(value)
+          ? 'integer'
+          : typeof value;
+    const okType = types.includes(actual) || (actual === 'integer' && types.includes('number'));
+    if (!okType) return { checked: true, valid: false };
+  }
+  if (Array.isArray(schema.required)) {
+    checked = true;
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return { checked: true, valid: false };
+    if (!schema.required.every((k) => Object.hasOwn(value, k))) return { checked: true, valid: false };
+  }
+  return { checked, valid: true };
+}
+
 function compactResult(summary) {
   const HARD_BYTE_CAP = 32_000;
   const audit = { ...summary.git_audit };
@@ -795,8 +835,8 @@ function compactResult(summary) {
     result.last_message = 'Structured output previewed; full JSON is in artifacts.structured_file.';
     result.last_message_truncated = true;
   }
-  // Enforce progressive UTF-8 byte budget (~20 KB soft trim, <=32 KB guaranteed hard ceiling).
-  const byteSize = (obj = result) => Buffer.byteLength(JSON.stringify(obj, null, 2), 'utf8');
+  // Enforce progressive UTF-8 byte budget (~20 KB soft trim, <=32 KB guaranteed hard ceiling including trailing newline).
+  const byteSize = (obj = result) => Buffer.byteLength(JSON.stringify(obj, null, 2), 'utf8') + 1;
   if (byteSize() > 20_000) {
     if (Array.isArray(result.failed_commands)) {
       result.failed_commands = result.failed_commands.slice(-3).map((fc) => ({
@@ -857,19 +897,32 @@ function compactResult(summary) {
       audit[`${key}_total`] ||= files.length;
       audit[key] = files.slice(0, 10);
     }
-    if (typeof result.last_message === 'string' && result.last_message.length > 1500) {
-      result.last_message = clipStr(result.last_message, 1500);
+    if (!summary.structured && typeof result.last_message === 'string' && result.last_message.length > 1500) {
+      const cut = truncateMarkdownSafe(result.last_message, 1500);
+      result.last_message = cut.text;
       result.last_message_truncated = true;
+      result.last_message_next_offset = cut.nextOffset;
     }
     if (result.structured && !result.structured_truncated) {
       result.structured = summarizeLargeStructured(summary.structured);
       result.structured_truncated = true;
       result.last_message_truncated = true;
+      result.last_message_next_offset = null;
     }
   }
   if (byteSize() > HARD_BYTE_CAP) {
     // Guaranteed bounded emergency fallback preserving gates, errors, counts, and artifact paths.
-    return {
+    const compactDetail = result.error_detail
+      ? {
+          root_error: clipStr(result.error_detail.root_error, 400),
+          termination_reason: clipStr(result.error_detail.termination_reason, 80),
+          reconnect_events: result.error_detail.reconnect_events || 0,
+          secondary_errors: Array.isArray(result.error_detail.secondary_errors)
+            ? result.error_detail.secondary_errors.slice(0, 3).map((e) => clipStr(e, 160))
+            : [],
+        }
+      : null;
+    const fallback = {
       ok: result.ok,
       execution_ok: result.execution_ok,
       verify_ok: result.verify_ok,
@@ -877,11 +930,20 @@ function compactResult(summary) {
       deliverable_ok: result.deliverable_ok,
       job_id: result.job_id,
       mode: result.mode,
-      slot: result.slot,
+      slot: clipStr(result.slot, 120),
       status: result.status,
       duration_ms: result.duration_ms,
-      worker: result.worker,
-      thread_id: result.thread_id,
+      worker: result.worker
+        ? {
+            id: result.worker.id,
+            model: clipStr(result.worker.model, 80),
+            effort: clipStr(result.worker.effort, 40),
+            requested_sandbox: result.worker.requested_sandbox,
+            effective_sandbox: result.worker.effective_sandbox,
+            effective_sandbox_source: result.worker.effective_sandbox_source,
+          }
+        : null,
+      thread_id: clipStr(result.thread_id, 120),
       resumed: result.resumed,
       turn_changed_files_total: summary.git_audit?.turn_changed_files?.length ?? 0,
       unexpected_changed_files_total: summary.git_audit?.unexpected_changed_files?.length ?? 0,
@@ -891,15 +953,37 @@ function compactResult(summary) {
       structured_truncated: Boolean(result.structured),
       last_message: 'Callback exceeded 32KB budget; inspect artifacts.summary_file or artifacts.result_file.',
       last_message_truncated: true,
-      warnings: Array.isArray(result.warnings) ? result.warnings.slice(0, 20) : [],
+      last_message_next_offset: null,
+      warnings: Array.isArray(result.warnings) ? result.warnings.slice(0, 12).map((w) => clipStr(w, 160)) : [],
       circuit_breaker: result.circuit_breaker,
       retry_recommended: result.retry_recommended,
-      error: clipStr(result.error, 800),
-      error_detail: result.error_detail,
-      artifacts: result.artifacts,
-      takeover_command: result.takeover_command,
+      error: clipStr(result.error, 500),
+      error_detail: compactDetail,
+      artifacts: result.artifacts
+        ? {
+            job_dir: clipStr(result.artifacts.job_dir, 400),
+            summary_file: clipStr(result.artifacts.summary_file, 400),
+            result_file: clipStr(result.artifacts.result_file, 400),
+            structured_file: clipStr(result.artifacts.structured_file, 400),
+          }
+        : null,
+      takeover_command: clipStr(result.takeover_command, 300),
       callback_compacted: true,
     };
+    if (byteSize(fallback) > HARD_BYTE_CAP) {
+      fallback.structured = null;
+      fallback.warnings = fallback.warnings.slice(0, 5);
+      fallback.takeover_command = null;
+      fallback.error = clipStr(fallback.error, 200);
+      if (fallback.error_detail) {
+        fallback.error_detail = {
+          root_error: clipStr(fallback.error_detail.root_error, 200),
+          termination_reason: fallback.error_detail.termination_reason,
+          reconnect_events: fallback.error_detail.reconnect_events,
+        };
+      }
+    }
+    return fallback;
   }
   return result;
 }
@@ -1201,7 +1285,7 @@ async function cmdRun(flags) {
     const existingBinding = existingLookup.binding;
     try {
       if (existingBinding?.lastJobId) reconcileOrphanJob(runsHome, existingBinding.lastJobId);
-      reconcileOrphanJobsForScope(runsHome, { repoRoot: repoKeyRoot, slot });
+      reconcileOrphanJobsForScope(runsHome, { repoRoot: repoKeyRoot });
     } catch {
       // Non-fatal orphan reconciliation.
     }
@@ -1392,6 +1476,7 @@ async function cmdRun(flags) {
     let lastAgentMessage = '';
     let failedMessage = null;
     let lastEventError = '';
+    let lastClassifiableError = '';
     let usage = null;
     let circuitBreaker = null;
     const warnings = [];
@@ -1541,6 +1626,7 @@ async function cmdRun(flags) {
       },
       onEventError: (msg) => {
         lastEventError = msg;
+        if (driver.classifyError(msg)) lastClassifiableError = msg;
         writeProgress(`[error] ${msg.slice(0, 240)}`);
       },
       onWarning: (w) => {
@@ -1625,7 +1711,9 @@ async function cmdRun(flags) {
           schemaValidationMode = 'builtin_strict';
           schemaFailed = !matchesBuiltinSchema(structuredOutput, readJsonStrictForUpdate(effective.schemaPath));
         } else {
-          schemaValidationMode = 'json_parse_only';
+          const customCheck = matchesBasicCustomSchema(structuredOutput, schemaObject);
+          schemaValidationMode = customCheck.checked ? 'custom_basic' : 'json_parse_only';
+          schemaFailed = !customCheck.valid;
         }
       }
       if (schemaFailed) warnings.push('schema_validation_failed');
@@ -1719,7 +1807,8 @@ async function cmdRun(flags) {
       const inCwdMut = allGitMut.filter(inCwdSubtree);
       const siblingMut = allGitMut.filter((f) => !inCwdSubtree(f));
       const repoLockAfterRo = inspectLockOwner(repoLockPath, 6 * 3600_000);
-      const concurrentWriteDetected = Boolean(repoLockBeforeRo?.alive || repoLockAfterRo?.alive);
+      const isExternalLiveLock = (owner) => Boolean(owner?.alive && !owner.unknown && owner.pid !== null && owner.pid !== process.pid);
+      const concurrentWriteDetected = isExternalLiveLock(repoLockBeforeRo) || isExternalLiveLock(repoLockAfterRo);
       const sandboxConfirmedReadOnly =
         effectiveSandboxSource === 'protocol'
           ? resolvedEffectiveSandbox === 'read-only'
@@ -1747,14 +1836,18 @@ async function cmdRun(flags) {
     }
     if (readOnlyMutated) warnings.push('read_only_workspace_mutated');
 
+    const businessErrorClass =
+      (failedMessage || (!exitedCleanly && !confirmedPostTurnReap && !userCancelled && !timedOut && !idleTimedOut))
+        ? driver.classifyError([failedMessage, lastClassifiableError, lastEventError, stderrTail])
+        : null;
     if (terminationUnconfirmed) {
       circuitBreaker ||= 'unconfirmed_process_termination';
     }
     if (reconnectLoopBroken) {
       circuitBreaker ||= 'reconnect_loop';
     }
-    if (!circuitBreaker && (failedMessage || (!exitedCleanly && !confirmedPostTurnReap && !userCancelled && !timedOut && !idleTimedOut))) {
-      circuitBreaker = driver.classifyError([failedMessage, lastEventError, stderrTail]);
+    if (!circuitBreaker && businessErrorClass) {
+      circuitBreaker = businessErrorClass;
     }
     const codexOk = turnCompleted && (exitedCleanly || confirmedPostTurnReap) && !failedMessage && !schemaFailed &&
       !userCancelled && !timedOut && !idleTimedOut && !loopBroken && !reconnectLoopBroken && !readOnlyMutated;
@@ -1807,8 +1900,8 @@ async function cmdRun(flags) {
       gitAudit.outside_repo_edits.length === 0 &&
       !(gitAudit.host_verify_unexpected_files?.length);
     const executionOk = codexOk && !userCancelled && !blockingGitError;
-    const verifyDeclared = !effectiveReadOnly && mode === 'dev' && verifyCmds.length > 0;
-    const verifySkipped = verifyDeclared && (flags['host-verify'] === false || Boolean(flags['no-host-verify']));
+    const verifyDeclared = mode === 'dev' && verifyCmds.length > 0;
+    const verifySkipped = verifyDeclared && !willHostVerify;
     const verifyOk = hostVerifyResults.length ? !failedHost : null;
     const overallOk = executionOk && !failedHost && (!effective.strictScope || scopeOk);
     const deliverableOk =
@@ -1841,7 +1934,7 @@ async function cmdRun(flags) {
       terminationReason = 'repeat_failure_loop';
     } else if (failedMessage) {
       errorMessage = failedMessage;
-      terminationReason = circuitBreaker || 'turn_failed';
+      terminationReason = businessErrorClass || circuitBreaker || 'turn_failed';
     } else if (terminationUnconfirmed) {
       errorMessage = spawnErr?.message || 'Process termination was not confirmed';
       terminationReason = 'unconfirmed_process_termination';
@@ -1889,6 +1982,7 @@ async function cmdRun(flags) {
         ...(gitAudit.host_verify_changed_files || []),
         ...gitAudit.edited_ignored_files,
         ...gitAudit.outside_repo_edits,
+        ...(gitAudit.allowed_outside_edits || []),
         ...(!beforeSnap.isGitRepo ? gitAudit.touched_files_from_events : []),
       ]);
       if (leftoverChanges.size > 0 && !effectiveReadOnly) {
@@ -1897,11 +1991,13 @@ async function cmdRun(flags) {
     }
 
     const threadIsEphemeral = isEphemeral || driverResult.threadEphemeral === true;
+    const isMissingRollout = businessErrorClass === 'missing_rollout' || circuitBreaker === 'missing_rollout';
+    const isActiveWriter = businessErrorClass === 'thread_active_writer' || circuitBreaker === 'thread_active_writer';
     const threadHasPersistedRollout =
       Boolean(activeThreadId) &&
       !threadIsEphemeral &&
       driverResult.threadPath !== null &&
-      circuitBreaker !== 'missing_rollout';
+      !isMissingRollout;
 
     const measured = measureUsage(usage, resumeThreadId, activeThreadId, existingBinding?.lastThreadUsage, driver.usageScope);
     if (measured.reason && resumeThreadId) warnings.push(`turn_usage_unavailable:${measured.reason}`);
@@ -1918,12 +2014,11 @@ async function cmdRun(flags) {
         }
         const zeroProgressRpcFailure =
           !turnCompleted &&
-          (circuitBreaker === 'thread_active_writer' || circuitBreaker === 'missing_rollout') &&
-          touchedPathsFromEvents.size === 0 &&
-          gitAudit.turn_changed_files.length === 0;
+          (isActiveWriter || isMissingRollout) &&
+          touchedPathsFromEvents.size === 0;
         if (zeroProgressRpcFailure && Object.keys(prev).length > 0) {
           let nextThreadId = prev.threadId || null;
-          if (circuitBreaker === 'missing_rollout') {
+          if (isMissingRollout) {
             nextThreadId = flags.session && prev.threadId && prev.threadId !== activeThreadId ? prev.threadId : null;
           }
           all[sessionKey] = {
@@ -1948,9 +2043,9 @@ async function cmdRun(flags) {
           ? resolvedEffectiveSandbox
           : (effective.sandbox === 'inherit' ? providerDefaults.sandbox_mode || 'inherit' : effective.sandbox);
         let nextThreadId = activeThreadId || null;
-        if (circuitBreaker === 'missing_rollout' || driverResult.threadEphemeral === true) {
+        if (isMissingRollout || driverResult.threadEphemeral === true || driverResult.threadPath === null) {
           nextThreadId = flags.session && prev.threadId && prev.threadId !== activeThreadId ? prev.threadId : null;
-        } else if (circuitBreaker === 'thread_active_writer' && prev.threadId) {
+        } else if (isActiveWriter && prev.threadId) {
           nextThreadId = prev.threadId;
         }
         const dirtyTruncated = afterSnap.dirtyFiles.length > MAX_SESSION_DIRTY_FILES;
@@ -2227,9 +2322,7 @@ async function cmdSessions(flags) {
     updateSessions(runsHome, (all) => {
       for (const [k, entry] of Object.entries(all)) {
         if (!matchesFilter(entry)) continue;
-        const lockKey = entry?.sessionKey || k;
-        const lockPath = path.join(runsHome, 'locks', `session-${hashKey(lockKey)}.lock`);
-        if (inspectLockOwner(lockPath, 300_000).alive) {
+        if (isSessionEntryLocked(runsHome, k, entry)) {
           skippedActive += 1;
           continue;
         }
@@ -2327,21 +2420,46 @@ function cmdConfig(positionals) {
   fail(`Unknown config subcommand: ${action}. Use show, init, or set.`);
 }
 
-function dirBytesRecursive(dir) {
-  let sum = 0;
-  try {
-    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
-      const p = path.join(dir, ent.name);
-      if (ent.isFile()) {
-        sum += fs.statSync(p).size;
-      } else if (ent.isDirectory()) {
-        sum += dirBytesRecursive(p);
-      }
-    }
-  } catch {
-    // Ignore transient stat errors.
+function isSessionEntryLocked(runsHome, key, entry) {
+  const keys = new Set([key, entry?.sessionKey].filter(Boolean));
+  const root = entry?.repoRoot || entry?.cwd;
+  const slot = entry?.slot || 'default';
+  const prov = entry?.provider || 'codex';
+  if (root) {
+    keys.add(makeSessionKey(root, prov, slot));
+    keys.add(makeLegacySessionKey(root, slot));
   }
-  return sum;
+  for (const lk of keys) {
+    const lockPath = path.join(runsHome, 'locks', `session-${hashKey(lk)}.lock`);
+    if (inspectLockOwner(lockPath, 300_000).alive) return true;
+  }
+  return false;
+}
+
+function dirBytesRecursive(dir) {
+  let bytes = 0;
+  let statErrors = 0;
+  let entries;
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return { bytes: 0, statErrors: 1 };
+  }
+  for (const ent of entries) {
+    const p = path.join(dir, ent.name);
+    if (ent.isFile()) {
+      try {
+        bytes += fs.statSync(p).size;
+      } catch {
+        statErrors += 1;
+      }
+    } else if (ent.isDirectory()) {
+      const sub = dirBytesRecursive(p);
+      bytes += sub.bytes;
+      statErrors += sub.statErrors;
+    }
+  }
+  return { bytes, statErrors };
 }
 
 function measureProtectedTrimTargets(jobDir) {
@@ -2358,8 +2476,8 @@ function measureProtectedTrimTargets(jobDir) {
   const cacheDir = path.join(jobDir, '.codex-cache');
   try {
     if (fs.lstatSync(cacheDir).isDirectory()) {
-      const b = dirBytesRecursive(cacheDir);
-      if (b > 0) targets.push({ path: cacheDir, isDir: true, bytes: b });
+      const sub = dirBytesRecursive(cacheDir);
+      if (sub.bytes > 0) targets.push({ path: cacheDir, isDir: true, bytes: sub.bytes });
     }
   } catch {
     // Missing cache dir.
@@ -2392,11 +2510,19 @@ function cmdGc(flags) {
   let prunedSessions = 0;
   let compactedSessions = 0;
 
-  // Fail closed on corrupt/unreadable sessions.json so GC can never delete referenced jobs with an empty protected set.
+  // Fail closed on corrupt/unreadable sessions.json or malformed entries so GC can never drop referenced jobs.
   const readStrictSessions = () => {
     const raw = readJsonStrictForUpdate(sessPath, {});
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
       throw new Error(`Invalid sessions state in ${sessPath}`);
+    }
+    for (const [k, entry] of Object.entries(raw)) {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+        throw new Error(`Corrupt session entry "${k}" in ${sessPath}`);
+      }
+      if (entry.lastJobId !== undefined && entry.lastJobId !== null && (typeof entry.lastJobId !== 'string' || !entry.lastJobId.trim())) {
+        throw new Error(`Invalid lastJobId in session entry "${k}" in ${sessPath}`);
+      }
     }
     return raw;
   };
@@ -2405,9 +2531,13 @@ function cmdGc(flags) {
   if (pruneSessions && fs.existsSync(sessPath)) {
     const applyPrune = (all) => {
       for (const [k, entry] of Object.entries(all)) {
-        const lockKey = entry?.sessionKey || k;
-        const lockPath = path.join(runsHome, 'locks', `session-${hashKey(lockKey)}.lock`);
-        if (inspectLockOwner(lockPath, 300_000).alive) continue;
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+          throw new Error(`Corrupt session entry "${k}" in ${sessPath}`);
+        }
+        if (entry.lastJobId !== undefined && entry.lastJobId !== null && (typeof entry.lastJobId !== 'string' || !entry.lastJobId.trim())) {
+          throw new Error(`Invalid lastJobId in session entry "${k}" in ${sessPath}`);
+        }
+        if (isSessionEntryLocked(runsHome, k, entry)) continue;
         const updatedMs = Date.parse(entry?.updatedAt || '');
         const isDeadNull = entry && !entry.threadId && (entry.consecutiveFailures || 0) > 0;
         const isExpired = Number.isFinite(updatedMs) && maxAgeMs > 0 && now - updatedMs >= maxAgeMs;
@@ -2429,16 +2559,19 @@ function cmdGc(flags) {
     simulatedSessions = readStrictSessions();
   }
 
-  const protectedIds = new Set(Object.values(simulatedSessions).map((s) => s?.lastJobId).filter(Boolean));
+  let protectedIds = new Set(Object.values(simulatedSessions).map((s) => s?.lastJobId).filter(Boolean));
   const jobs = fs.readdirSync(jobsDir, { withFileTypes: true }).filter((d) => d.isDirectory());
   let reconciledOrphans = 0;
+  let totalStatErrors = 0;
   const entries = jobs
     .map((d) => {
       const full = path.join(jobsDir, d.name);
       const file = path.join(full, 'meta.json');
       if (!fs.lstatSync(file, { throwIfNoEntry: false })?.isFile()) return null;
-      let meta = readJsonSoft(file, null);
+      const meta = readJsonSoft(file, null);
       if (meta?.job_id !== d.name) return null;
+      // Freeze directory mtime BEFORE orphan reconciliation writes files into the directory so dry-run & real GC sort identically.
+      const preMtimeMs = fs.statSync(full).mtimeMs;
       let effectiveStatus = meta.status;
       if (meta.status === 'running' && Number.isInteger(meta.pid) && meta.pid > 0 && !isProcessAlive(meta.pid)) {
         if (reconcileOrphanJob(runsHome, d.name, { dryRun })) {
@@ -2447,12 +2580,12 @@ function cmdGc(flags) {
         }
       }
       if (!['completed', 'failed', 'aborted'].includes(effectiveStatus)) return null;
-      const stat = fs.statSync(full);
-      const bytes = maxMb > 0 ? dirBytesRecursive(full) : 0;
-      return { id: d.name, full, mtimeMs: stat.mtimeMs, bytes };
+      const measured = maxMb > 0 ? dirBytesRecursive(full) : { bytes: 0, statErrors: 0 };
+      totalStatErrors += measured.statErrors;
+      return { id: d.name, full, mtimeMs: preMtimeMs, bytes: measured.bytes };
     })
     .filter(Boolean)
-    .sort((a, b) => b.mtimeMs - a.mtimeMs);
+    .sort((a, b) => b.mtimeMs - a.mtimeMs || b.id.localeCompare(a.id));
 
   const beforeBytes = maxMb > 0 ? entries.reduce((acc, item) => acc + item.bytes, 0) : 0;
   let totalBytes = beforeBytes;
@@ -2480,17 +2613,21 @@ function cmdGc(flags) {
     }
   }
 
-  // Re-verify protected IDs under sessions.lock right before destructive deletion to prevent race with concurrent finishers.
+  // Re-verify protected IDs under sessions.lock and atomically move candidates to .gc-trash before releasing lock,
+  // so recursive fs.rmSync never blocks concurrent updateSessions calls.
   let actualRemoved = 0;
+  const trashDir = path.join(runsHome, '.gc-trash');
+  const stagedTrashPaths = [];
   if (dryRun) {
     actualRemoved = candidatesToDelete.length;
   } else if (candidatesToDelete.length > 0) {
     const lock = acquireFileLock(path.join(runsHome, 'sessions.lock'), { waitMs: 5000, label: 'sessions' });
     try {
       const freshSessions = readStrictSessions();
-      const freshProtected = new Set(Object.values(freshSessions).map((s) => s?.lastJobId).filter(Boolean));
+      protectedIds = new Set(Object.values(freshSessions).map((s) => s?.lastJobId).filter(Boolean));
+      ensureDir(trashDir);
       for (const item of candidatesToDelete) {
-        if (freshProtected.has(item.id)) {
+        if (protectedIds.has(item.id)) {
           totalBytes += item.bytes;
           removedSet.delete(item.id);
           continue;
@@ -2501,11 +2638,34 @@ function cmdGc(flags) {
           removedSet.delete(item.id);
           continue;
         }
-        fs.rmSync(item.full, { recursive: true, force: true });
-        actualRemoved += 1;
+        const stagedPath = path.join(trashDir, `${process.pid}-${Date.now()}-${item.id}`);
+        try {
+          fs.renameSync(item.full, stagedPath);
+          stagedTrashPaths.push(stagedPath);
+          actualRemoved += 1;
+        } catch (err) {
+          if (err?.code === 'ENOENT') {
+            actualRemoved += 1;
+          } else {
+            totalBytes += item.bytes;
+            removedSet.delete(item.id);
+          }
+        }
       }
     } finally {
       lock.release();
+    }
+    for (const staged of stagedTrashPaths) {
+      try {
+        fs.rmSync(staged, { recursive: true, force: true });
+      } catch {
+        // Best-effort post-lock cleanup.
+      }
+    }
+    try {
+      if (fs.existsSync(trashDir) && fs.readdirSync(trashDir).length === 0) fs.rmdirSync(trashDir);
+    } catch {
+      // Ignore empty trash dir cleanup race.
     }
   }
 
@@ -2546,8 +2706,9 @@ function cmdGc(flags) {
     res.after_mb = Number((totalBytes / 1_048_576).toFixed(2));
     res.freed_mb = Number((Math.max(0, beforeBytes - totalBytes) / 1_048_576).toFixed(2));
     res.budget_mb = maxMb;
-    res.budget_met = totalBytes <= maxBytes;
+    res.budget_met = totalStatErrors === 0 && totalBytes <= maxBytes;
     res.protected_mb = Number((protectedBytes / 1_048_576).toFixed(2));
+    if (totalStatErrors > 0) res.stat_errors = totalStatErrors;
   }
   printJson(res);
 }
@@ -2566,6 +2727,27 @@ export async function runCli(argv = process.argv.slice(2)) {
   validateFlagsForSubcommand(sub, flags);
   if (['doctor', 'run', 'sessions', 'gc'].includes(sub) && positionals.length > 0) {
     fail(`Unexpected positional argument(s) for "${sub}": ${positionals.join(' ')}`);
+  }
+  if (sub === 'inspect' && positionals.length > 1) {
+    fail(`Unexpected positional argument(s) for "inspect": ${positionals.slice(1).join(' ')}`);
+  }
+  if (sub === 'worktree') {
+    const wtAction = positionals[0] || 'list';
+    if (wtAction === 'list' && positionals.length > 1) {
+      fail(`Unexpected positional argument(s) for "worktree list": ${positionals.slice(1).join(' ')}`);
+    }
+    if (wtAction === 'remove' && positionals.length > 2) {
+      fail(`Unexpected positional argument(s) for "worktree remove": ${positionals.slice(2).join(' ')}. Use --force=false for boolean flags.`);
+    }
+  }
+  if (sub === 'config') {
+    const cfgAction = positionals[0] || 'show';
+    if ((cfgAction === 'show' || cfgAction === 'init') && positionals.length > 1) {
+      fail(`Unexpected positional argument(s) for "config ${cfgAction}": ${positionals.slice(1).join(' ')}`);
+    }
+    if (cfgAction === 'set' && positionals.length > 3) {
+      fail(`Unexpected positional argument(s) for "config set": ${positionals.slice(3).join(' ')}`);
+    }
   }
 
   switch (sub) {

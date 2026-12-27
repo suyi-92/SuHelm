@@ -49,6 +49,7 @@ if (args[0] === 'app-server' && args.includes('--help')) {
         const res = {
           thread: threadObj,
           ...(options.reportedSandbox ? { sandbox: { type: options.reportedSandbox } } : {}),
+          ...(options.extraThreadRes || {}),
         };
         send({ id: msg.id, result: res });
         send({ method: 'thread/started', params: { thread: threadObj } });
@@ -69,7 +70,15 @@ if (args[0] === 'app-server' && args.includes('--help')) {
       } else if (msg.method === 'turn/start') {
         const tid = msg.params.threadId;
         const turnId = options.turnId || 'turn-1';
-        send({ id: msg.id, result: { turn: { id: turnId, status: 'inProgress', items: [] } } });
+        if (options.coalescedOldTurn) {
+          process.stdout.write(
+            `${JSON.stringify({ id: msg.id, result: { turn: { id: turnId, status: 'inProgress', items: [] } } })}\n` +
+            `${JSON.stringify({ method: 'thread/tokenUsage/updated', params: { threadId: tid, turnId: 'old-turn', tokenUsage: { total: { inputTokens: 888888, cachedInputTokens: 0, outputTokens: 999 } } } })}\n` +
+            `${JSON.stringify({ method: 'turn/completed', params: { threadId: tid, turn: { id: 'old-turn', status: 'completed', items: [{ type: 'agentMessage', phase: 'final_answer', text: 'STALE_OLD_TURN' }] } } })}\n`,
+          );
+        } else {
+          send({ id: msg.id, result: { turn: { id: turnId, status: 'inProgress', items: [] } } });
+        }
         send({ method: 'turn/started', params: { threadId: tid, turn: { id: turnId, status: 'inProgress', items: [] } } });
         if (options.stderr) console.error(options.stderr);
         for (const f of options.remove || []) fs.unlinkSync(f);
@@ -122,7 +131,7 @@ if (args[0] === 'app-server' && args.includes('--help')) {
             }
             send({
               method: 'turn/completed',
-              params: { threadId: tid, turn: { id: turnId, status: 'completed', items: [] } },
+              params: { threadId: tid, turn: { id: turnId, status: 'completed', items: options.completedItems || [] } },
             });
           }
         }

@@ -214,6 +214,7 @@ export function runAppServerTurn({
     let reconnectLoopBroken = false;
     let turnCompleted = false;
     let turnFinalized = false;
+    let turnStartRequested = false;
     let activeThreadId = requests.threadParams?.threadId || null;
     let activeTurnId = null;
     let titleApplied = null;
@@ -222,7 +223,6 @@ export function runAppServerTurn({
     let threadPath = undefined;
     let explicitFinalAnswer = '';
     let unphasedCandidate = '';
-    let commentaryBuffer = '';
     const messageDeltas = new Map();
     const seenFileChanges = new Set();
     let lastProgressMs = Date.now();
@@ -407,7 +407,7 @@ export function runAppServerTurn({
             }, timeoutMs)
           : null;
         if (timer) timer.unref();
-        pendingRpc.set(id, { resolve: res, reject: rej, timer });
+        pendingRpc.set(id, { method, resolve: res, reject: rej, timer });
         if (!writeMessage({ id, method, params })) {
           if (timer) clearTimeout(timer);
           pendingRpc.delete(id);
@@ -461,8 +461,9 @@ export function runAppServerTurn({
     const handleNotification = (msg) => {
       const method = String(msg.method || '');
       const params = msg.params || {};
+      const notifTurnId = params.turnId || params.turn?.id || null;
       const isForeignThread = Boolean(params.threadId && activeThreadId && params.threadId !== activeThreadId);
-      const isForeignTurn = Boolean(params.turnId && activeTurnId && params.turnId !== activeTurnId);
+      const isForeignTurn = Boolean(notifTurnId && activeTurnId && notifTurnId !== activeTurnId);
 
       if (method === 'thread/started') {
         markProgress();
@@ -475,7 +476,7 @@ export function runAppServerTurn({
       }
 
       if (method === 'thread/tokenUsage/updated') {
-        if (isForeignThread) return;
+        if (isForeignThread || isForeignTurn || !turnStartRequested || turnFinalized) return;
         const normalized = normalizeTokenUsage(params.tokenUsage);
         if (normalized) {
           const sig = `${normalized.input_tokens}:${normalized.output_tokens}`;
@@ -489,7 +490,7 @@ export function runAppServerTurn({
       }
 
       if (method === 'item/agentMessage/delta') {
-        if (isForeignThread || isForeignTurn) return;
+        if (isForeignThread || isForeignTurn || !turnStartRequested || turnFinalized) return;
         if (typeof params.delta === 'string' && params.delta.length > 0) {
           markProgress();
           if (typeof params.itemId === 'string') {
@@ -500,7 +501,7 @@ export function runAppServerTurn({
       }
 
       if (method === 'turn/diff/updated') {
-        if (isForeignThread || isForeignTurn) return;
+        if (isForeignThread || isForeignTurn || !turnStartRequested || turnFinalized) return;
         const sig = typeof params.diff === 'string' ? `${params.diff.length}:${params.diff.slice(0, 64)}:${params.diff.slice(-64)}` : JSON.stringify(params).slice(0, 128);
         if (sig !== lastDiffSig) {
           lastDiffSig = sig;
@@ -510,16 +511,22 @@ export function runAppServerTurn({
       }
 
       if (method === 'turn/started') {
-        if (!isForeignThread) markProgress();
+        if (isForeignThread || !turnStartRequested || turnFinalized) return;
+        if (!activeTurnId && typeof params.turn?.id === 'string' && params.turn.id) {
+          activeTurnId = params.turn.id;
+        }
+        if (!isForeignTurn) markProgress();
         return;
       }
 
       if (method === 'item/commandExecution/outputDelta') {
+        if (isForeignThread || isForeignTurn || !turnStartRequested || turnFinalized) return;
         if (typeof params.delta === 'string' && params.delta.length > 0) markProgress();
         return;
       }
 
       if (method.startsWith('item/reasoning/')) {
+        if (isForeignThread || isForeignTurn || !turnStartRequested || turnFinalized) return;
         const delta = params.delta ?? params.text ?? '';
         if (typeof delta === 'string' && delta.length > 0) markProgress();
         return;
@@ -529,12 +536,12 @@ export function runAppServerTurn({
         const item = params.item || {};
         const itemType = String(item.type || '');
         if (isSubagentItemType(itemType)) {
-          markProgress();
+          if (turnStartRequested && !turnFinalized) markProgress();
           const detail = item.tool || item.agentPath || item.kind || item.status || itemType;
           onSubagentEvent?.(itemType, String(detail));
           return;
         }
-        if (isForeignThread || isForeignTurn) return;
+        if (isForeignThread || isForeignTurn || !turnStartRequested || turnFinalized) return;
         markProgress();
         if (itemType === 'commandExecution') {
           onCommandStarted?.(String(item.command || ''));
@@ -546,23 +553,22 @@ export function runAppServerTurn({
         const item = params.item || {};
         const itemType = String(item.type || '');
         if (itemType === 'fileChange') {
-          markProgress();
+          if (turnStartRequested && !turnFinalized) markProgress();
           emitFileChanges(item, params.threadId);
           return;
         }
         if (isSubagentItemType(itemType)) {
-          markProgress();
+          if (turnStartRequested && !turnFinalized) markProgress();
           const detail = item.tool || item.agentPath || item.kind || item.status || itemType;
           onSubagentEvent?.(itemType, String(detail));
           return;
         }
-        if (isForeignThread || isForeignTurn) return;
+        if (isForeignThread || isForeignTurn || !turnStartRequested || turnFinalized) return;
         markProgress();
         if (itemType === 'agentMessage') {
           const text = typeof item.text === 'string' ? item.text : messageDeltas.get(item.id) || '';
           if (typeof text === 'string' && text.length > 0) {
             if (item.phase === 'commentary') {
-              commentaryBuffer = text;
               onProgress?.(`[commentary] ${text.slice(0, 140).replace(/\s+/g, ' ')}`);
             } else if (item.phase === 'final_answer') {
               explicitFinalAnswer = text;
@@ -589,7 +595,7 @@ export function runAppServerTurn({
       }
 
       if (method === 'error') {
-        if (isForeignThread) return;
+        if (isForeignThread || isForeignTurn || !turnStartRequested || turnFinalized) return;
         const errText = formatTurnError(params.error) || 'app-server error';
         if (params.willRetry || /Reconnecting\.\.\.|responseStreamDisconnected|stream disconnected|idle timeout waiting for websocket/i.test(errText)) {
           reconnectEvents += 1;
@@ -608,20 +614,19 @@ export function runAppServerTurn({
       }
 
       if (method === 'turn/completed') {
-        if (isForeignThread) return;
+        if (isForeignThread || isForeignTurn || !turnStartRequested || turnFinalized) return;
         const turn = params.turn || {};
-        if (activeTurnId && turn.id && turn.id !== activeTurnId) return;
         markProgress();
         const turnItems = Array.isArray(turn.items) ? turn.items : [];
         for (const it of turnItems) {
           if (it?.type === 'fileChange') emitFileChanges(it, params.threadId);
         }
-        const finalFromItems =
-          [...turnItems].reverse().find((it) => it?.type === 'agentMessage' && it.phase === 'final_answer' && typeof it.text === 'string')?.text ||
-          [...turnItems].reverse().find((it) => it?.type === 'agentMessage' && it.phase !== 'commentary' && typeof it.text === 'string')?.text ||
-          '';
+        const explicitFinalFromItems =
+          [...turnItems].reverse().find((it) => it?.type === 'agentMessage' && it.phase === 'final_answer' && typeof it.text === 'string')?.text || '';
+        const unphasedFromItems =
+          [...turnItems].reverse().find((it) => it?.type === 'agentMessage' && it.phase !== 'commentary' && typeof it.text === 'string')?.text || '';
         if (turn.status === 'completed') {
-          const resolvedText = finalFromItems || explicitFinalAnswer || unphasedCandidate;
+          const resolvedText = explicitFinalFromItems || explicitFinalAnswer || unphasedFromItems || unphasedCandidate;
           if (resolvedText && resolvedText !== explicitFinalAnswer) {
             explicitFinalAnswer = resolvedText;
             onAgentMessage?.(resolvedText);
@@ -662,6 +667,13 @@ export function runAppServerTurn({
           const detail = typeof msg.error?.message === 'string' ? msg.error.message : JSON.stringify(msg.error);
           entry.reject(new Error(`app-server RPC error (${msg.error?.code ?? 'unknown'}): ${detail}`));
         } else {
+          // Bind activeThreadId / activeTurnId synchronously before any subsequent line in the same stdout chunk runs.
+          if ((entry.method === 'thread/start' || entry.method === 'thread/resume') && typeof msg.result?.thread?.id === 'string') {
+            activeThreadId = msg.result.thread.id;
+          }
+          if (entry.method === 'turn/start' && typeof msg.result?.turn?.id === 'string') {
+            activeTurnId = msg.result.turn.id;
+          }
           entry.resolve(msg.result);
         }
         return;
@@ -773,16 +785,24 @@ export function runAppServerTurn({
       const tid = threadRes?.thread?.id || requests.threadParams?.threadId;
       if (!tid) throw new Error(`${requests.threadMethod} did not return a thread id`);
       activeThreadId = tid;
-      effectiveSandbox = normalizeReportedSandbox(threadRes?.sandbox || threadRes?.thread?.sandbox || threadRes?.sandboxPolicy);
+      const reportedSandboxes = [
+        normalizeReportedSandbox(threadRes?.sandbox),
+        normalizeReportedSandbox(threadRes?.thread?.sandbox),
+        normalizeReportedSandbox(threadRes?.sandboxPolicy),
+      ].filter(Boolean);
+      const distinctSandboxes = [...new Set(reportedSandboxes)];
+      effectiveSandbox = distinctSandboxes[0] || null;
       if (typeof threadRes?.thread?.ephemeral === 'boolean') threadEphemeral = threadRes.thread.ephemeral;
       if (threadRes?.thread?.path !== undefined) threadPath = threadRes.thread.path;
       reportSessionId?.(tid);
 
       if (requests.threadParams?.sandbox === 'read-only') {
-        if (effectiveSandbox && effectiveSandbox !== 'read-only') {
-          throw new Error(`Sandbox escalation blocked: requested read-only but server returned ${effectiveSandbox}`);
+        const escalated = distinctSandboxes.find((sb) => sb !== 'read-only');
+        if (escalated) {
+          effectiveSandbox = escalated;
+          throw new Error(`Sandbox escalation blocked: requested read-only but server returned ${escalated}`);
         }
-        if (!effectiveSandbox) {
+        if (distinctSandboxes.length === 0) {
           onWarning?.('read_only_sandbox_unconfirmed');
         }
       }
@@ -797,12 +817,13 @@ export function runAppServerTurn({
         }
       }
 
+      turnStartRequested = true;
       const turnRes = await callRpc(
         'turn/start',
         { threadId: tid, ...requests.turnParamsBase },
         rpcTimeoutMs,
       );
-      activeTurnId = turnRes?.turn?.id || null;
+      if (!activeTurnId && turnRes?.turn?.id) activeTurnId = turnRes.turn.id;
       if (activeTurnId) onProgress?.(`[turn.started] ${activeTurnId}`);
     })().catch((err) => {
       if (settled) return;

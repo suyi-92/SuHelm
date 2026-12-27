@@ -18,7 +18,7 @@ const RATE_LIMIT_RE = /\b(?:http\s*)?429\b|\b(?:rate|usage)[_\s-]?limit(?:ed|s|[
 const AUTH_RE = /\b401\b|\b(?:unauthorized|invalid[_\s-]?api[_\s-]?key|auth(?:entication)?[_\s-]?(?:error|failed)|token[_\s-]?expired)\b/i;
 const QUOTA_RE = /\b(?:quota[_\s-]?(?:exceeded|exhausted)|insufficient[_\s-]?quota|billing|sessionBudgetExceeded|(?:apiKey|project|organization)SpendLimitExceeded)\b/i;
 const DAYBREAK_REFUSAL_RE = /flagged for possible cybersecurity risk|apply for Daybreak access|cyber permissive safeguards/i;
-const POLICY_CODE_RE = /(?<![A-Za-z0-9_])(?:content_policy_violation|policy_violation|safety_refusal)(?![A-Za-z0-9_])(?!\s*[=:]\s*0\b)/i;
+const POLICY_CODE_RE = /(?<![A-Za-z0-9_])(?:content_policy_violation|policy_violation|safety_refusal)(?![A-Za-z0-9_])(?!["']?\s*[:=]\s*(?:0|false)\b)/i;
 const ACTIVE_WRITER_RE = /already has an active writer/i;
 const NO_ROLLOUT_RE = /no rollout found for thread id/i;
 

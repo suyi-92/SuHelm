@@ -257,23 +257,52 @@ function normalizeProcName(name) {
   return String(name || '').trim().toLowerCase().replace(/\.exe$/, '');
 }
 
-export function probeProcessIdentity(pid) {
+function readLinuxBootTimeMs() {
+  try {
+    const text = fs.readFileSync('/proc/stat', 'utf8');
+    const m = text.match(/^btime\s+(\d+)/m);
+    return m ? Number(m[1]) * 1000 : null;
+  } catch {
+    return null;
+  }
+}
+
+export function probeProcessIdentity(pid, timeoutMs = 3000) {
   if (!Number.isInteger(pid) || pid <= 0) return { exists: false };
+  const boundedTimeout = Math.max(200, Math.min(3000, Number.isFinite(timeoutMs) ? timeoutMs : 3000));
   try {
     if (process.platform === 'linux') {
       const comm = fs.readFileSync(`/proc/${pid}/comm`, 'utf8').trim();
-      const st = fs.statSync(`/proc/${pid}`);
-      return { exists: true, name: comm, startMs: Math.round(st.ctimeMs) };
+      let startMs = null;
+      try {
+        const statText = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+        const rparen = statText.lastIndexOf(')');
+        if (rparen !== -1) {
+          const rest = statText.slice(rparen + 2).trim().split(/\s+/);
+          // Field 22 (starttime in clock ticks since boot) is index 19 after field 2 (comm).
+          const ticks = Number(rest[19]);
+          const btimeMs = readLinuxBootTimeMs();
+          if (Number.isFinite(ticks) && ticks >= 0 && Number.isFinite(btimeMs)) {
+            startMs = Math.round(btimeMs + (ticks / 100) * 1000);
+          }
+        }
+      } catch {
+        // Leave startMs null if /proc/<pid>/stat cannot be parsed.
+      }
+      return { exists: true, name: comm, startMs };
     }
     if (process.platform === 'win32') {
       const psCmd = `$p = Get-Process -Id ${pid} -ErrorAction SilentlyContinue; if (-not $p) { 'NOT_FOUND' } else { $st = $null; try { $st = [int64]([DateTimeOffset]$p.StartTime.ToUniversalTime()).ToUnixTimeMilliseconds() } catch {}; [pscustomobject]@{ name = $p.ProcessName; startMs = $st } | ConvertTo-Json -Compress }`;
       const out = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psCmd], {
         windowsHide: true,
-        timeout: 3000,
+        timeout: boundedTimeout,
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'ignore'],
       }).trim();
-      if (!out || out === 'NOT_FOUND') return { exists: false };
+      if (!out) return null;
+      if (out === 'NOT_FOUND') {
+        return probeProcessStatus(pid) === 'dead' ? { exists: false } : null;
+      }
       const parsed = JSON.parse(out);
       return {
         exists: true,
@@ -281,24 +310,33 @@ export function probeProcessIdentity(pid) {
         startMs: Number.isFinite(parsed.startMs) ? parsed.startMs : null,
       };
     }
-    const out = execFileSync('ps', ['-p', String(pid), '-o', 'comm=,lstart='], {
+    const out = execFileSync('ps', ['-p', String(pid), '-o', 'lstart=,comm='], {
       windowsHide: true,
-      timeout: 3000,
+      timeout: boundedTimeout,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
     }).trim();
-    if (!out) return { exists: false };
-    const m = out.match(/^(\S+)\s+(.+)$/);
-    if (!m) return { exists: true, name: path.basename(out), startMs: null };
-    const startMs = Date.parse(m[2]);
-    return { exists: true, name: path.basename(m[1]), startMs: Number.isFinite(startMs) ? startMs : null };
+    if (!out) {
+      return probeProcessStatus(pid) === 'dead' ? { exists: false } : null;
+    }
+    // lstart format: "Sun Dec 27 19:00:00 2026" (5 whitespace-separated tokens), followed by comm (which may contain spaces).
+    const m = out.match(/^(\S+\s+\S+\s+\S+\s+\S+\s+\S+)\s+(.+)$/);
+    if (!m) return null;
+    const startMs = Date.parse(m[1]);
+    return {
+      exists: true,
+      name: path.basename(m[2].trim()),
+      startMs: Number.isFinite(startMs) ? startMs : null,
+    };
   } catch (err) {
-    if (err?.code === 'ENOENT' && process.platform === 'linux') return { exists: false };
+    if (err?.code === 'ENOENT' && process.platform === 'linux') {
+      return probeProcessStatus(pid) === 'dead' ? { exists: false } : null;
+    }
     return null;
   }
 }
 
-function inspectLockStale(lockPath, staleMs) {
+function inspectLockStale(lockPath, staleMs, probeBudgetMs = 3000) {
   const stat = fs.statSync(lockPath);
   let existing;
   try {
@@ -320,7 +358,7 @@ function inspectLockStale(lockPath, staleMs) {
     } else if (existing.pid !== process.pid && ageMs >= Math.max(staleMs, 1000)) {
       // Never steal a lock from a verified live holder purely due to lock age.
       // Only recover when OS process identity proves the original holder exited or the PID was recycled.
-      const identity = probeProcessIdentity(existing.pid);
+      const identity = probeProcessIdentity(existing.pid, probeBudgetMs);
       if (identity?.exists === false) {
         stale = true;
       } else if (identity?.exists === true) {
@@ -360,7 +398,8 @@ export function inspectLockOwner(lockPath, staleMs = 60_000) {
     if (err?.code === 'ENOENT') {
       return { exists: false, alive: false, stale: false, pid: null, label: null, token: null };
     }
-    return { exists: true, alive: false, stale: false, pid: null, label: null, token: null };
+    // Fail conservatively when a lock file exists but cannot be inspected (e.g., EPERM/EBUSY).
+    return { exists: true, alive: true, stale: false, unknown: true, pid: null, label: null, token: null };
   }
 }
 
@@ -407,7 +446,8 @@ export function acquireFileLock(lockPath, { waitMs = 10_000, staleMs = 60_000, l
     }
     let retryImmediately = false;
     try {
-      const info = inspectLockStale(lockPath, staleMs);
+      const remainingBudget = Math.max(200, Math.min(3000, waitMs > 0 ? deadline - Date.now() : 3000));
+      const info = inspectLockStale(lockPath, staleMs, remainingBudget);
       holder = info.holder;
       if (info.stale && (!staleAttempted || Date.now() < deadline)) {
         staleAttempted = true;
@@ -425,7 +465,8 @@ export function acquireFileLock(lockPath, { waitMs = 10_000, staleMs = 60_000, l
         }
         if (gotGuard) {
           try {
-            const recheck = inspectLockStale(lockPath, staleMs);
+            const recheckBudget = Math.max(200, Math.min(3000, waitMs > 0 ? deadline - Date.now() : 3000));
+            const recheck = inspectLockStale(lockPath, staleMs, recheckBudget);
             holder = recheck.holder;
             if (recheck.stale) {
               fs.rmSync(lockPath);
