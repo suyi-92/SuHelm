@@ -210,32 +210,162 @@ export function terminateProcessTree(pid, { force = false } = {}) {
   }
 }
 
+let cachedPwshPath;
+
+export function findPwshExecutable() {
+  if (cachedPwshPath !== undefined) return cachedPwshPath;
+  if (process.platform !== 'win32') {
+    cachedPwshPath = null;
+    return null;
+  }
+  const pathEnv = process.env.PATH || process.env.Path || '';
+  const dirs = pathEnv.split(path.delimiter).map((d) => d.trim().replace(/^"(.*)"$/, '$1')).filter(Boolean);
+  for (const dir of dirs) {
+    const full = path.join(dir, 'pwsh.exe');
+    if (isExecutable(full)) {
+      cachedPwshPath = full;
+      return full;
+    }
+  }
+  cachedPwshPath = null;
+  return null;
+}
+
+export function decodeProcessOutput(buf) {
+  if (!buf || !buf.length) return '';
+  // Detect UTF-16LE (common from wsl.exe and Windows system utilities): BOM or high odd-index NUL density.
+  if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) {
+    return buf.subarray(2).toString('utf16le').replace(/\0/g, '');
+  }
+  if (buf.length >= 6) {
+    let oddNuls = 0;
+    let evenNuls = 0;
+    const sampleLen = Math.min(buf.length, 512);
+    for (let i = 0; i < sampleLen; i++) {
+      if (buf[i] === 0) {
+        if (i & 1) oddNuls++;
+        else evenNuls++;
+      }
+    }
+    if (oddNuls >= 3 && oddNuls > evenNuls * 3 && oddNuls * 4 >= sampleLen) {
+      const evenLen = buf.length - (buf.length & 1);
+      return buf.subarray(0, evenLen).toString('utf16le').replace(/\0/g, '');
+    }
+  }
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(buf).replace(/\0/g, '');
+  } catch {
+    if (process.platform === 'win32') {
+      try {
+        return new TextDecoder('gb18030').decode(buf).replace(/\0/g, '');
+      } catch {
+        // Fall through to lenient UTF-8.
+      }
+    }
+    return buf.toString('utf8').replace(/\0/g, '');
+  }
+}
+
+export function selectVerifyShell(command, requestedShell = 'auto') {
+  const pref = String(requestedShell || 'auto').trim().toLowerCase();
+  const isWin = process.platform === 'win32';
+  if (!isWin) {
+    if (pref === 'auto' || pref === 'sh') return { shell: 'sh', program: '/bin/sh' };
+    if (pref === 'pwsh') return { shell: 'pwsh', program: 'pwsh' };
+    throw new Error(`Unsupported --verify-shell "${pref}" on ${process.platform}. Allowed: auto, sh, pwsh`);
+  }
+  if (pref === 'cmd') return { shell: 'cmd', program: process.env.ComSpec || 'cmd.exe' };
+  if (pref === 'powershell') return { shell: 'powershell', program: 'powershell.exe' };
+  if (pref === 'pwsh') return { shell: 'pwsh', program: findPwshExecutable() || 'pwsh.exe' };
+  if (pref !== 'auto') {
+    throw new Error(`Unsupported --verify-shell "${pref}" on win32. Allowed: auto, pwsh, powershell, cmd`);
+  }
+  const trimmed = String(command || '').trim();
+  if (/^call\s+/i.test(trimmed) || /(?:^|[;&|]\s*)call\s+/i.test(trimmed)) {
+    return { shell: 'cmd', program: process.env.ComSpec || 'cmd.exe' };
+  }
+  if (/(?:&&|\|\|)/.test(trimmed)) {
+    const pwsh = findPwshExecutable();
+    const looksPowerShell = /\$env:|\b(?:Write-Output|Set-Content|Get-Content|Get-ChildItem|New-Item|Test-Path|Select-Object|Select-String|Start-Sleep|Join-Path|Out-Null)\b|\[Console\]|-LiteralPath\b/i.test(trimmed);
+    if (pwsh) return { shell: 'pwsh', program: pwsh };
+    if (!looksPowerShell) return { shell: 'cmd', program: process.env.ComSpec || 'cmd.exe' };
+  }
+  return { shell: 'powershell', program: 'powershell.exe' };
+}
+
+function classifyVerifyFailure(shell, exitCode, timedOut, outputText) {
+  if (timedOut) return 'timeout';
+  if (exitCode === 0) return null;
+  if (
+    (shell === 'powershell' || shell === 'pwsh') &&
+    /(?:ParserError|InvalidEndOfLine|TerminatorExpectedAtEndOfString|MissingEndCurlyBrace|UnexpectedToken|CommandNotFoundException.*\(call:String\))/i.test(outputText)
+  ) {
+    return 'shell_syntax_error';
+  }
+  return 'test_failed';
+}
+
 /**
  * Spawn a cross-platform shell command for outer host verification (--verify-cmd).
  */
-export function runHostVerifyCommand(command, cwd, timeoutMs = 600_000, extraEnv = {}, signal) {
+export function runHostVerifyCommand(command, cwd, timeoutMs = 600_000, extraEnv = {}, signal, options = {}) {
   return new Promise((resolve) => {
     const started = Date.now();
     const isWin = process.platform === 'win32';
-    const utf8 = '[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [System.Text.UTF8Encoding]::new($false); ';
-    const child = spawn(isWin ? 'powershell.exe' : '/bin/sh',
-      isWin ? ['-NoProfile', '-NonInteractive', '-Command', utf8 + command] : ['-lc', command], {
-        cwd,
-        env: buildChildEnv(process.env, extraEnv),
-        detached: !isWin,
-        windowsHide: true,
-        stdio: ['ignore', 'pipe', 'pipe'],
+    let selected;
+    try {
+      selected = selectVerifyShell(command, options.shell || 'auto');
+    } catch (err) {
+      resolve({
+        command,
+        shell: options.shell || 'auto',
+        passed: false,
+        exitCode: null,
+        timedOut: false,
+        failureKind: 'spawn_error',
+        durationMs: Date.now() - started,
+        outputTail: err.message,
       });
-    let stdout = '';
-    let stderr = '';
+      return;
+    }
+    const utf8 = '[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [System.Text.UTF8Encoding]::new($false); ';
+    let spawnArgs;
+    const spawnOpts = {
+      cwd,
+      env: buildChildEnv(process.env, extraEnv),
+      detached: !isWin,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    };
+    if (selected.shell === 'cmd') {
+      spawnArgs = ['/d', '/s', '/c', `chcp 65001 >nul 2>&1 & ${command}`];
+    } else if (selected.shell === 'pwsh' || selected.shell === 'powershell') {
+      spawnArgs = ['-NoProfile', '-NonInteractive', '-Command', utf8 + command];
+    } else {
+      spawnArgs = ['-lc', command];
+    }
+    const child = spawn(selected.program, spawnArgs, spawnOpts);
+    const MAX_CAPTURE = 128 * 1024;
+    const stdoutChunks = [];
+    const stderrChunks = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    const pushBounded = (list, chunk, currentBytes) => {
+      list.push(chunk);
+      let total = currentBytes + chunk.length;
+      while (total > MAX_CAPTURE && list.length > 1) {
+        const dropped = list.shift();
+        total -= dropped.length;
+      }
+      if (total > MAX_CAPTURE && list.length === 1) {
+        list[0] = list[0].subarray(list[0].length - MAX_CAPTURE);
+        total = list[0].length;
+      }
+      return total;
+    };
     let timedOut = false;
     let settled = false;
     let confirmTimer = null;
-    const MAX_CAPTURE = 128 * 1024;
-    const appendBounded = (buf, chunk) => {
-      const combined = buf + chunk;
-      return combined.length > MAX_CAPTURE ? combined.slice(-MAX_CAPTURE) : combined;
-    };
 
     const finish = (result) => {
       if (settled) return;
@@ -246,6 +376,12 @@ export function runHostVerifyCommand(command, cwd, timeoutMs = 600_000, extraEnv
       resolve(result);
     };
 
+    const mergeOutput = (extra = '') => {
+      const out = decodeProcessOutput(Buffer.concat(stdoutChunks)).trimEnd();
+      const err = decodeProcessOutput(Buffer.concat(stderrChunks)).trimEnd();
+      return [out, err, extra].filter(Boolean).join('\n--- stderr ---\n');
+    };
+
     const stopVerifyChild = () => {
       if (settled || confirmTimer) return;
       if (child.pid) terminateProcessTree(child.pid, { force: true });
@@ -253,15 +389,15 @@ export function runHostVerifyCommand(command, cwd, timeoutMs = 600_000, extraEnv
       child.stderr?.destroy();
       confirmTimer = setTimeout(() => {
         child.unref();
-        const merged = [stdout.trimEnd(), stderr.trimEnd(), '[verify] process exit was not confirmed after termination']
-          .filter(Boolean)
-          .join('\n--- stderr ---\n');
+        const merged = mergeOutput('[verify] process exit was not confirmed after termination');
         const outputTail = merged.length > 4000 ? `...(truncated)\n${merged.slice(-4000)}` : merged;
         finish({
           command,
+          shell: selected.shell,
           passed: false,
           exitCode: null,
           timedOut,
+          failureKind: timedOut ? 'timeout' : 'spawn_error',
           terminationUnconfirmed: true,
           durationMs: Date.now() - started,
           outputTail,
@@ -271,11 +407,11 @@ export function runHostVerifyCommand(command, cwd, timeoutMs = 600_000, extraEnv
     const onAbort = () => stopVerifyChild();
     signal?.addEventListener('abort', onAbort, { once: true });
 
-    child.stdout?.setEncoding('utf8').on('data', (c) => {
-      stdout = appendBounded(stdout, c);
+    child.stdout?.on('data', (c) => {
+      stdoutBytes = pushBounded(stdoutChunks, c, stdoutBytes);
     });
-    child.stderr?.setEncoding('utf8').on('data', (c) => {
-      stderr = appendBounded(stderr, c);
+    child.stderr?.on('data', (c) => {
+      stderrBytes = pushBounded(stderrChunks, c, stderrBytes);
     });
 
     const timer = timeoutMs > 0
@@ -288,22 +424,27 @@ export function runHostVerifyCommand(command, cwd, timeoutMs = 600_000, extraEnv
     child.on('error', (err) => {
       finish({
         command,
+        shell: selected.shell,
         passed: false,
         exitCode: null,
         timedOut,
+        failureKind: 'spawn_error',
         durationMs: Date.now() - started,
-        outputTail: `Failed to spawn verification shell: ${err.message}`,
+        outputTail: `Failed to spawn verification shell (${selected.shell}): ${err.message}`,
       });
     });
 
     child.on('close', (code) => {
-      const merged = [stdout.trimEnd(), stderr.trimEnd()].filter(Boolean).join('\n--- stderr ---\n');
+      const merged = mergeOutput();
       const outputTail = merged.length > 4000 ? `...(truncated)\n${merged.slice(-4000)}` : merged;
+      const passed = !timedOut && !signal?.aborted && code === 0;
       finish({
         command,
-        passed: !timedOut && !signal?.aborted && code === 0,
+        shell: selected.shell,
+        passed,
         exitCode: code,
         timedOut,
+        failureKind: passed ? null : classifyVerifyFailure(selected.shell, code, timedOut, merged),
         durationMs: Date.now() - started,
         outputTail,
       });

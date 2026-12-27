@@ -237,14 +237,18 @@ export function readCodexConfigNonSensitive() {
   return result;
 }
 
-export function isProcessAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
+export function probeProcessStatus(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return 'dead';
   try {
     process.kill(pid, 0);
-    return true;
+    return 'alive';
   } catch (err) {
-    return err?.code === 'EPERM';
+    return err?.code === 'EPERM' ? 'eperm' : 'dead';
   }
+}
+
+export function isProcessAlive(pid) {
+  return probeProcessStatus(pid) !== 'dead';
 }
 
 function inspectLockStale(lockPath, staleMs) {
@@ -257,9 +261,20 @@ function inspectLockStale(lockPath, staleMs) {
   }
   const hasOwner = Number.isInteger(existing?.pid) && existing.pid > 0;
   const holder = hasOwner ? `pid=${existing.pid} (${existing.label || 'busy'})` : 'unknown holder';
-  const stale = hasOwner
-    ? !isProcessAlive(existing.pid)
-    : Date.now() - stat.mtimeMs >= Math.max(1000, Math.min(staleMs, 2000));
+  const ageMs = Date.now() - (Number.isFinite(existing?.createdMs) ? existing.createdMs : stat.mtimeMs);
+  let stale = false;
+  if (!hasOwner) {
+    stale = Date.now() - stat.mtimeMs >= Math.max(1000, Math.min(staleMs, 2000));
+  } else {
+    const status = probeProcessStatus(existing.pid);
+    if (status === 'dead') {
+      stale = true;
+    } else if (existing.pid !== process.pid) {
+      // Honor explicit long staleMs caps (e.g., 6h write locks) and Windows recycled privileged PIDs (EPERM).
+      if (staleMs >= 60_000 && ageMs >= staleMs) stale = true;
+      else if (process.platform === 'win32' && status === 'eperm' && ageMs >= Math.max(staleMs, 60_000)) stale = true;
+    }
+  }
   return { stat, holder, stale };
 }
 
@@ -272,6 +287,7 @@ export function acquireFileLock(lockPath, { waitMs = 10_000, staleMs = 60_000, l
   const token = `${process.pid}-${crypto.randomUUID()}`;
   const payload = JSON.stringify({
     pid: process.pid,
+    processName: path.basename(process.execPath),
     token,
     label,
     createdAt: new Date().toISOString(),

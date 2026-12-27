@@ -12,6 +12,7 @@ import {
   expandHome,
   generateJobId,
   hashKey,
+  isProcessAlive,
   loadUserConfig,
   normalizePathKey,
   paginateText,
@@ -43,6 +44,42 @@ const READ_ONLY_MODES = new Set(['audit', 'plan-review', 'review', 'research']);
 const VALID_SANDBOXES = new Set(['inherit', 'read-only', 'workspace-write', 'danger-full-access']);
 const MAX_LOG_BYTES = 50 * 1024 * 1024;
 const MAX_SAFE_TIMER_SECONDS = 2_147_000;
+const MAX_SESSION_DIRTY_FILES = 200;
+
+function reconcileOrphanJob(runsHome, jobId) {
+  if (!jobId) return false;
+  const jdir = path.join(runsHome, 'jobs', path.basename(String(jobId)));
+  const metaPath = path.join(jdir, 'meta.json');
+  const sumPath = path.join(jdir, 'summary.json');
+  if (!fs.lstatSync(metaPath, { throwIfNoEntry: false })?.isFile()) return false;
+  const meta = readJsonSoft(metaPath, null);
+  if (!meta || meta.job_id !== path.basename(String(jobId)) || meta.status !== 'running') return false;
+  if (!Number.isInteger(meta.pid) || meta.pid <= 0 || isProcessAlive(meta.pid)) return false;
+  const abortedAt = new Date().toISOString();
+  if (!fs.existsSync(sumPath)) {
+    writeJsonAtomic(sumPath, {
+      ok: false,
+      execution_ok: false,
+      verify_ok: null,
+      scope_ok: false,
+      deliverable_ok: false,
+      job_id: meta.job_id,
+      mode: meta.mode || null,
+      slot: meta.slot || 'default',
+      status: 'aborted',
+      error: 'orphaned_process_terminated',
+      reconciled_at: abortedAt,
+    });
+  }
+  writeJsonAtomic(metaPath, {
+    ...meta,
+    status: 'aborted',
+    phase: 'done',
+    error: meta.error || 'orphaned_process_terminated',
+    updated_at: abortedAt,
+  });
+  return true;
+}
 
 const DEV_CHARTER = [
   '[Executor Charter]',
@@ -76,11 +113,19 @@ function fail(message, extra = {}) {
   throw Object.assign(new Error(message), { extra });
 }
 
-function parseArgv(argv) {
+function parseArgv(argv, subcommand = null) {
   const positionals = [];
   const flags = Object.create(null);
+  const allowedFlags = subcommand ? SUBCOMMAND_FLAGS[subcommand] : null;
+  const checkKnownFlag = (name) => {
+    if (allowedFlags && !allowedFlags.has(name)) {
+      const hint = FLAG_TYPO_HINTS[name] ? ` Did you mean ${FLAG_TYPO_HINTS[name]}?` : '';
+      fail(`Unknown flag "--${name}" for "${subcommand}".${hint} Run with --help.`);
+    }
+  };
   const repeatable = new Set([
     'allowed-path',
+    'allow-outside-dir',
     'acceptance',
     'verify-cmd',
     'image',
@@ -95,6 +140,7 @@ function parseArgv(argv) {
     'isolate-cache',
     'host-verify',
     'no-host-verify',
+    'strict-scope',
     'no-daemon',
     'daemon',
     'no-schema',
@@ -103,8 +149,11 @@ function parseArgv(argv) {
     'reset-failures',
     'no-lock',
     'dry-run',
+    'verbose-events',
     'force',
     'reset',
+    'prune',
+    'prune-sessions',
     'json',
     'help',
     'h',
@@ -129,6 +178,7 @@ function parseArgv(argv) {
     let value;
     if (arg.startsWith('--') && eqIdx > 2) {
       name = arg.slice(2, eqIdx);
+      checkKnownFlag(name);
       value = arg.slice(eqIdx + 1);
       if (booleanFlags.has(name)) {
         if (value !== 'true' && value !== 'false') throw new Error(`--${name} must be true or false`);
@@ -136,6 +186,7 @@ function parseArgv(argv) {
       }
     } else if (arg.startsWith('--')) {
       name = arg.slice(2);
+      checkKnownFlag(name);
       if (booleanFlags.has(name)) {
         value = true;
       } else {
@@ -154,6 +205,50 @@ function parseArgv(argv) {
     }
   }
   return { positionals, flags };
+}
+
+const SUBCOMMAND_FLAGS = {
+  doctor: new Set(['worker', 'backend', 'codex-source', 'codex-bin', 'cwd', 'json', 'help']),
+  run: new Set([
+    'mode', 'cwd', 'slot', 'prompt', 'prompt-file', 'worker', 'backend', 'title',
+    'codex-source', 'codex-bin', 'model', 'effort', 'sandbox', 'session',
+    'new-session', 'ephemeral', 'allowed-path', 'allow-outside-dir', 'acceptance',
+    'verify-cmd', 'verify-shell', 'host-verify', 'no-host-verify', 'strict-scope',
+    'on-failure', 'image', 'base-ref', 'schema', 'output-schema', 'no-schema',
+    'no-charter', 'worktree', 'worktree-name', 'isolate-cache', 'timeout',
+    'verify-timeout', 'idle-timeout', 'max-brief-chars', 'max-repeat-fail',
+    'break-on-loop', 'no-daemon', 'daemon', 'enable', 'disable', 'extra-arg',
+    'reset-failures', 'no-lock', 'dry-run', 'verbose-events', 'help',
+  ]),
+  inspect: new Set(['section', 'offset', 'max-chars', 'help']),
+  sessions: new Set(['cwd', 'provider', 'slot', 'reset', 'prune', 'days', 'help']),
+  worktree: new Set(['cwd', 'force', 'help']),
+  config: new Set(['help']),
+  gc: new Set(['keep', 'days', 'max-mb', 'prune-sessions', 'dry-run', 'help']),
+};
+
+const FLAG_TYPO_HINTS = {
+  repo: '--cwd',
+  dir: '--cwd',
+  workdir: '--cwd',
+  path: '--cwd',
+  file: '--prompt-file',
+  reasoning: '--effort',
+  'reasoning-effort': '--effort',
+  verify: '--verify-cmd',
+  'allowed-paths': '--allowed-path',
+  'timeout-seconds': '--timeout',
+};
+
+function validateFlagsForSubcommand(sub, flags) {
+  const allowed = SUBCOMMAND_FLAGS[sub];
+  if (!allowed) return;
+  for (const key of Object.keys(flags)) {
+    if (!allowed.has(key)) {
+      const hint = FLAG_TYPO_HINTS[key] ? ` Did you mean ${FLAG_TYPO_HINTS[key]}?` : '';
+      fail(`Unknown flag "--${key}" for "${sub}".${hint} Run with --help.`);
+    }
+  }
 }
 
 function showHelp() {
@@ -183,8 +278,11 @@ Key run options:
   --sandbox inherit|read-only|workspace-write|danger-full-access
   --session <uuid> | --new-session | --ephemeral Session continuity controls (--ephemeral cannot combine with --session)
   --allowed-path <path>                          Repeatable scope boundary for native Git audit
+  --allow-outside-dir <dir>                      Repeatable external dir allowed for scratch/artifacts
+  --strict-scope                                 Fail (exit 1) when scope_ok is false
   --acceptance <text>                            Repeatable hard acceptance criterion
   --verify-cmd <cmd>                             Repeatable verification command (also run on host in writable dev mode)
+  --verify-shell auto|pwsh|powershell|cmd|sh     Shell for host --verify-cmd (default: auto)
   --no-host-verify                               Skip outer host execution of --verify-cmd
   --on-failure diagnose_and_fix|report           Failure policy written into prompt contract
   --image <path>                                 Repeatable screenshot/design image (localImage in app-server, --image= in exec)
@@ -200,7 +298,9 @@ Key run options:
 }
 
 function normalizeCommandSignature(cmd) {
-  return String(cmd || '').replace(/\s+/g, ' ').trim().slice(0, 200);
+  const norm = String(cmd || '').replace(/\s+/g, ' ').trim();
+  if (!norm) return '';
+  return norm.length <= 200 ? norm : `${norm.slice(0, 120)}#${hashKey(norm)}`;
 }
 
 function resolveEffectiveSettings({ mode, flags, userConfig }) {
@@ -259,6 +359,11 @@ function resolveEffectiveSettings({ mode, flags, userConfig }) {
   if (!Number.isFinite(verifyTimeoutSeconds) || verifyTimeoutSeconds < 0 || verifyTimeoutSeconds > MAX_SAFE_TIMER_SECONDS) {
     throw new Error(`--verify-timeout must be 0 (unlimited) or a number <= ${MAX_SAFE_TIMER_SECONDS} seconds`);
   }
+  const verifyShell = String(flags['verify-shell'] || 'auto').trim().toLowerCase();
+  const validVerifyShells = new Set(['auto', 'pwsh', 'powershell', 'cmd', 'sh']);
+  if (!validVerifyShells.has(verifyShell)) {
+    throw new Error(`Invalid --verify-shell "${verifyShell}". Allowed: auto, pwsh, powershell, cmd, sh`);
+  }
 
   return {
     driver,
@@ -274,6 +379,8 @@ function resolveEffectiveSettings({ mode, flags, userConfig }) {
     schemaPath,
     timeoutSeconds,
     verifyTimeoutSeconds,
+    verifyShell,
+    strictScope: Boolean(flags['strict-scope']),
     idleTimeoutSeconds: Number(flags['idle-timeout'] ?? userConfig.idleTimeoutSeconds ?? 0),
     maxBriefChars: Number(flags['max-brief-chars'] ?? userConfig.maxBriefChars ?? 6000),
     maxRepeatFail: Number(flags['max-repeat-fail'] ?? userConfig.maxRepeatFail ?? 4),
@@ -291,6 +398,7 @@ function composePrompt({
   mode,
   noCharter,
   allowedPaths,
+  allowedOutsideDirs,
   acceptance,
   verifyCmds,
   onFailure,
@@ -352,6 +460,10 @@ function composePrompt({
   if (allowedPaths?.length) {
     contractLines.push('### Allowed Paths (Scope Boundary)');
     for (const p of allowedPaths) contractLines.push(`- ${p}`);
+  }
+  if (allowedOutsideDirs?.length) {
+    contractLines.push('### Allowed Outside Directories (Scratch / Artifacts)');
+    for (const d of allowedOutsideDirs) contractLines.push(`- ${d}`);
   }
   if (acceptance?.length) {
     contractLines.push('### Acceptance Criteria');
@@ -600,30 +712,32 @@ function compactResult(summary) {
     result.structured_truncated = true;
     result.last_message = 'Structured output previewed; full JSON is in artifacts.structured_file.';
   }
-  // Enforce a soft overall UTF-8 byte budget (~32 KB) with progressive compaction while keeping counts & artifact links.
+  // Enforce a soft overall UTF-8 byte budget (~20 KB for noisy tails, ~32 KB hard cap) while keeping counts & artifact links.
   const byteSize = () => Buffer.byteLength(JSON.stringify(result, null, 2), 'utf8');
-  if (byteSize() > 32_000) {
+  if (byteSize() > 20_000) {
     if (Array.isArray(result.failed_commands)) {
       result.failed_commands = result.failed_commands.slice(-3).map((fc) => ({
         ...fc,
-        output_tail: clipStr(fc.output_tail, 600),
+        output_tail: clipStr(fc.output_tail, 400),
       }));
     }
     if (Array.isArray(result.host_verify)) {
       result.host_verify = result.host_verify.map((hv) => ({
         ...hv,
-        outputTail: clipStr(hv.outputTail, 1200),
+        outputTail: clipStr(hv.outputTail, 1000),
       }));
     }
-    if (audit.diff_stat.length > 1500) {
-      audit.diff_stat_total_chars ||= audit.diff_stat.length;
-      audit.diff_stat = paginateText(audit.diff_stat, 0, 1500).content;
-    }
     if (byteSize() > 32_000) {
-      for (const [key, files] of Object.entries(audit)) {
-        if (!Array.isArray(files) || files.length <= 25) continue;
-        audit[`${key}_total`] ||= files.length;
-        audit[key] = files.slice(0, 25);
+      if (audit.diff_stat.length > 1500) {
+        audit.diff_stat_total_chars ||= audit.diff_stat.length;
+        audit.diff_stat = paginateText(audit.diff_stat, 0, 1500).content;
+      }
+      if (byteSize() > 32_000) {
+        for (const [key, files] of Object.entries(audit)) {
+          if (!Array.isArray(files) || files.length <= 25) continue;
+          audit[`${key}_total`] ||= files.length;
+          audit[key] = files.slice(0, 25);
+        }
       }
     }
     result.callback_compacted = true;
@@ -670,6 +784,12 @@ async function cmdRun(flags) {
   if (!fs.existsSync(initialCwd) || !fs.statSync(initialCwd).isDirectory()) {
     fail(`Target --cwd directory does not exist: ${initialCwd}`);
   }
+
+  const allowedOutsideDirs = (flags['allow-outside-dir'] || []).map((p) => {
+    const raw = String(p || '').trim();
+    if (!raw) fail('Empty --allow-outside-dir value');
+    return safeRealpath(path.resolve(initialCwd, expandHome(raw)));
+  });
 
   const images = (flags.image || []).map((p) => {
     const abs = path.resolve(initialCwd, expandHome(p));
@@ -730,6 +850,7 @@ async function cmdRun(flags) {
       mode,
       noCharter: Boolean(flags['no-charter']),
       allowedPaths,
+      allowedOutsideDirs,
       acceptance: flags.acceptance || [],
       verifyCmds: flags['verify-cmd'] || [],
       onFailure: String(flags['on-failure'] || 'diagnose_and_fix'),
@@ -759,6 +880,8 @@ async function cmdRun(flags) {
       disables: flags.disable || [],
       extraArgs: flags['extra-arg'] || [],
     });
+    const dryEffectiveSandbox =
+      effective.sandbox === 'inherit' ? providerDefaults.sandbox_mode || 'inherit' : effective.sandbox;
     const workerSummary = {
       id: driver.id,
       provider: driver.provider,
@@ -770,6 +893,8 @@ async function cmdRun(flags) {
       model: effective.model || providerDefaults.model || 'inherit',
       effort: effective.effort || providerDefaults.model_reasoning_effort || 'inherit',
       sandbox: effective.sandbox,
+      requested_sandbox: effective.sandbox,
+      effective_sandbox: dryEffectiveSandbox,
     };
     printJson({
       ok: true,
@@ -790,11 +915,14 @@ async function cmdRun(flags) {
         model: workerSummary.model,
         effort: workerSummary.effort,
         sandbox: workerSummary.sandbox,
+        requested_sandbox: workerSummary.requested_sandbox,
+        effective_sandbox: workerSummary.effective_sandbox,
       },
       resumed: Boolean(resumeThreadId),
       thread_id: resumeThreadId,
       thread_title: prepared.title || null,
       allowed_paths: allowedPaths,
+      allowed_outside_dirs: allowedOutsideDirs,
       review_scope: reviewScope,
       args: prepared.args,
       ...prepared.dryRunDetails,
@@ -890,15 +1018,30 @@ async function cmdRun(flags) {
       sessionKey = makeSessionKey(repoKeyRoot, driver.provider, slot);
       if (!isEphemeral) sessionLock = acquireSessionLock(runsHome, sessionKey);
     }
+    const repoLockPath = path.join(runsHome, 'locks', `repo-${hashKey(normalizePathKey(repoKeyRoot))}.lock`);
+    const readRepoLockMarker = () => {
+      try {
+        return fs.readFileSync(repoLockPath, 'utf8');
+      } catch {
+        return null;
+      }
+    };
+    const repoLockBeforeRo = effective.sandbox === 'read-only' ? readRepoLockMarker() : null;
     // Keep the repository write lock provider-independent so different workers cannot write concurrently to the same checkout.
     if (effective.sandbox !== 'read-only' && !flags.worktree && !flags['no-lock']) {
-      const lockPath = path.join(runsHome, 'locks', `repo-${hashKey(normalizePathKey(repoKeyRoot))}.lock`);
-      repoLock = acquireFileLock(lockPath, { waitMs: 3000, staleMs: 6 * 3600_000, label: `write:${repoKeyRoot}` });
+      repoLock = acquireFileLock(repoLockPath, { waitMs: 3000, staleMs: 6 * 3600_000, label: `write:${repoKeyRoot}` });
     }
     const existingLookup = isEphemeral
       ? { key: sessionKey, binding: null }
       : lookupSessionBinding(loadSessions(runsHome), repoKeyRoot, driver.provider, slot);
     const existingBinding = existingLookup.binding;
+    if (existingBinding?.lastJobId) {
+      try {
+        reconcileOrphanJob(runsHome, existingBinding.lastJobId);
+      } catch {
+        // Non-fatal orphan reconciliation.
+      }
+    }
     if (
       flags.worktree &&
       !flags['new-session'] &&
@@ -963,6 +1106,9 @@ async function cmdRun(flags) {
         for (const f of committed.files) changedSet.add(f);
         workspaceSyncOmitted = Math.max(0, committed.total - committed.files.length);
       }
+      if (existingBinding.lastDirtyFilesTruncated) {
+        headerItems.push(`(prior dirty snapshot was capped at ${existingBinding.lastDirtyFiles?.length || 0}/${existingBinding.lastDirtyFilesTotal || '?'} files)`);
+      }
       workspaceSyncFiles = [...headerItems, ...[...changedSet].sort()];
     }
 
@@ -980,6 +1126,7 @@ async function cmdRun(flags) {
       mode,
       noCharter: Boolean(flags['no-charter']),
       allowedPaths,
+      allowedOutsideDirs,
       acceptance,
       verifyCmds,
       onFailure,
@@ -1070,8 +1217,10 @@ async function cmdRun(flags) {
     );
 
     const eventsStream = openLog(eventsFile);
-    const reasoningStream = openLog(reasoningFile);
+    let reasoningStream = null;
     let eventsBytes = 0;
+    const verboseEvents = Boolean(flags['verbose-events']) || process.env.SUHELM_VERBOSE_EVENTS === '1';
+    const NOISY_EVENT_RE = /"method"\s*:\s*"(?:item\/commandExecution\/outputDelta|item\/agentMessage\/delta|item\/reasoning\/(?:summaryTextDelta|textDelta)|turn\/diff\/updated)"/;
 
     let activeThreadId = resumeThreadId;
     let lastAgentMessage = '';
@@ -1109,10 +1258,12 @@ async function cmdRun(flags) {
       },
       onRawLine: (line) => {
         meta.last_activity_at = new Date().toISOString();
-        if (eventsBytes < MAX_LOG_BYTES) {
-          const chunk = `${line}\n`;
+        if (!verboseEvents && NOISY_EVENT_RE.test(line)) return;
+        const chunk = `${line}\n`;
+        const chunkBytes = Buffer.byteLength(chunk, 'utf8');
+        if (eventsBytes + chunkBytes <= MAX_LOG_BYTES) {
           eventsStream.write(chunk);
-          eventsBytes += Buffer.byteLength(chunk, 'utf8');
+          eventsBytes += chunkBytes;
         }
       },
       onStderrLine: (line) => writeProgress(`[stderr] ${line.slice(0, 220)}`),
@@ -1138,7 +1289,10 @@ async function cmdRun(flags) {
         persistMeta();
       },
       onReasoning: (text) => {
-        reasoningStream.write(`---\n${text.trim()}\n\n`);
+        const trimmed = String(text || '').trim();
+        if (!trimmed) return;
+        reasoningStream ||= openLog(reasoningFile);
+        reasoningStream.write(`---\n${trimmed}\n\n`);
         meta.phase = 'thinking';
         meta.current_activity = 'reasoning';
         writeProgress('[thinking] (recorded to reasoning.md)');
@@ -1265,7 +1419,16 @@ async function cmdRun(flags) {
 
     let structuredOutput = null;
     let schemaFailed = false;
-    if (effective.schemaPath) {
+    const eligibleForSchema =
+      Boolean(effective.schemaPath) &&
+      turnCompleted &&
+      !failedMessage &&
+      !timedOut &&
+      !idleTimedOut &&
+      !userCancelled &&
+      !loopBroken &&
+      !spawnErr;
+    if (eligibleForSchema) {
       try {
         structuredOutput = JSON.parse(fullLastMessage);
       } catch {
@@ -1296,7 +1459,16 @@ async function cmdRun(flags) {
       }
     }
 
-    const scope = { cwd: workingCwd, allowedPaths, originalRoot: worktreeInfo?.repoRoot };
+    const resolvedEffectiveSandbox =
+      driverResult.effectiveSandbox ||
+      (effective.sandbox === 'inherit' ? providerDefaults.sandbox_mode || 'inherit' : effective.sandbox);
+    meta.requested_sandbox = effective.sandbox;
+    meta.effective_sandbox = resolvedEffectiveSandbox;
+    if (effective.sandbox === 'inherit' && resolvedEffectiveSandbox === 'danger-full-access') {
+      warnings.push('effective_sandbox_danger_full_access');
+    }
+
+    const scope = { cwd: workingCwd, allowedPaths, allowedOutsideDirs, originalRoot: worktreeInfo?.repoRoot };
     const gitAudit = await auditTurnChanges({
       ...scope, before: beforeSnap, after: afterSnap, touchedPathsFromEvents: [...touchedPathsFromEvents],
     });
@@ -1311,13 +1483,50 @@ async function cmdRun(flags) {
     if (gitAudit.outside_repo_edits.length) warnings.push(`outside_repo_edits:${gitAudit.outside_repo_edits.length}`);
     if (gitAudit.directory_boundaries.length) warnings.push('directory_boundaries_not_recursively_audited');
 
-    // Explicit read-only postcondition: any detected workspace mutation during a read-only turn fails closed.
-    const readOnlyMutated = readOnly && (
-      gitAudit.turn_changed_files.length > 0 ||
-      gitAudit.staged_changed_files.length > 0 ||
-      gitAudit.edited_ignored_files.length > 0 ||
-      gitAudit.outside_repo_edits.length > 0
-    );
+    // Read-only postcondition: separate worker/cwd mutations from external sibling-subdir or concurrent-writer drift.
+    let readOnlyMutated = false;
+    gitAudit.external_drift_files = [];
+    gitAudit.baseline_stale = false;
+    if (readOnly) {
+      const allGitMut = [...new Set([...gitAudit.turn_changed_files, ...gitAudit.staged_changed_files])];
+      const hasDirectWorkerWrite =
+        touchedPathsFromEvents.size > 0 ||
+        gitAudit.edited_ignored_files.length > 0 ||
+        gitAudit.outside_repo_edits.length > 0;
+      const cwdRelToRoot = beforeSnap.isGitRepo && beforeSnap.root
+        ? path.relative(beforeSnap.root, workingCwd).replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
+        : '';
+      const inCwdSubtree = (relFile) => {
+        if (!cwdRelToRoot || cwdRelToRoot === '.') return true;
+        const norm = String(relFile).replace(/\\/g, '/').replace(/\/+$/, '');
+        if (process.platform === 'win32') {
+          const a = norm.toLowerCase();
+          const b = cwdRelToRoot.toLowerCase();
+          return a === b || a.startsWith(`${b}/`);
+        }
+        return norm === cwdRelToRoot || norm.startsWith(`${cwdRelToRoot}/`);
+      };
+      const inCwdMut = allGitMut.filter(inCwdSubtree);
+      const siblingMut = allGitMut.filter((f) => !inCwdSubtree(f));
+      const repoLockAfterRo = readRepoLockMarker();
+      const concurrentWriteDetected = Boolean(repoLockBeforeRo || repoLockAfterRo);
+
+      if (hasDirectWorkerWrite) {
+        readOnlyMutated = true;
+      } else if (inCwdMut.length > 0) {
+        if (concurrentWriteDetected && resolvedEffectiveSandbox === 'read-only') {
+          gitAudit.external_drift_files = allGitMut;
+          gitAudit.baseline_stale = true;
+          warnings.push(`concurrent_workspace_drift_during_readonly:${allGitMut.length}`);
+        } else {
+          readOnlyMutated = true;
+        }
+      } else if (siblingMut.length > 0) {
+        gitAudit.external_drift_files = siblingMut;
+        gitAudit.baseline_stale = true;
+        warnings.push(`external_sibling_workspace_drift:${siblingMut.length}`);
+      }
+    }
     if (readOnlyMutated) warnings.push('read_only_workspace_mutated');
 
     const exitedCleanly = exitCode === 0 && !signal && !spawnErr;
@@ -1341,13 +1550,20 @@ async function cmdRun(flags) {
       for (const cmd of verifyCmds) {
         const tag = `[host-verify ${hostVerifyResults.length + 1}/${verifyCmds.length}]`;
         writeProgress(`${tag} ${cmd}`);
-        const result = await runHostVerifyCommand(cmd, workingCwd, verifyTimeoutMs, extraEnv, cancel.signal);
+        const result = await runHostVerifyCommand(cmd, workingCwd, verifyTimeoutMs, extraEnv, cancel.signal, {
+          shell: effective.verifyShell,
+        });
         hostVerifyResults.push(result);
-        writeProgress(`${tag} ${result.passed ? 'PASS' : 'FAIL'} (exit=${result.exitCode}, ${result.durationMs}ms)`);
+        writeProgress(`${tag} ${result.passed ? 'PASS' : 'FAIL'} (shell=${result.shell}, exit=${result.exitCode}, ${result.durationMs}ms${result.failureKind ? `, kind=${result.failureKind}` : ''})`);
         if (result.terminationUnconfirmed) circuitBreaker ||= 'unconfirmed_process_termination';
         if (!result.passed || userCancelled) break;
       }
-      const hostSnapOpts = { readOnly: true, captureBaseline: false, captureStage: false };
+      const hostSnapOpts = {
+        readOnly: true,
+        captureBaseline: false,
+        captureStage: false,
+        untrackedMode: afterSnap.untrackedMode || 'all',
+      };
       const finalSnap = await captureWorkspaceSnapshot(workingCwd, hostSnapOpts);
       const hostAudit = await auditTurnChanges({ ...scope, before: afterSnap, after: finalSnap, lightweight: true });
       afterSnap = finalSnap;
@@ -1367,23 +1583,83 @@ async function cmdRun(flags) {
 
     const failedHost = hostVerifyResults.find((r) => !r.passed);
     const blockingGitError = Boolean(gitAudit.error && !gitAudit.patch_only_error);
-    const overallOk = codexOk && !userCancelled && !failedHost && !blockingGitError;
+    const scopeOk =
+      !readOnlyMutated &&
+      gitAudit.unexpected_changed_files.length === 0 &&
+      gitAudit.outside_repo_edits.length === 0 &&
+      !(gitAudit.host_verify_unexpected_files?.length);
+    const executionOk = codexOk && !userCancelled && !blockingGitError;
+    const verifyOk = hostVerifyResults.length ? !failedHost : null;
+    const overallOk = executionOk && !failedHost && (!effective.strictScope || scopeOk);
+    const deliverableOk =
+      overallOk &&
+      scopeOk &&
+      gitAudit.status !== 'failed' &&
+      gitAudit.status !== 'incomplete';
     const winHint = driver.formatHint(exitCode, stderrTail);
     let errorMessage = null;
-    if (userCancelled) errorMessage = 'user_cancelled';
-    else if (spawnErr) errorMessage = spawnErr.message;
-    else if (priorFailedExit) errorMessage = lastEventError || stderrTail.trim().slice(-1000) || `Worker exited with code ${exitCodeBeforeReap ?? exitSignalBeforeReap}`;
-    else if (postTurnReaped && !confirmedPostTurnReap) errorMessage = 'post_turn_reaped';
-    else if (timedOut) errorMessage = `Wall timeout exceeded (${effective.timeoutSeconds}s)`;
-    else if (idleTimedOut) errorMessage = `Idle timeout exceeded (${effective.idleTimeoutSeconds}s)`;
-    else if (loopBroken) errorMessage = `Repeated failing command loop (${repeatFailCount}x)`;
-    else if (failedMessage) errorMessage = failedMessage;
-    else if (!exitedCleanly && !confirmedPostTurnReap) errorMessage = lastEventError || stderrTail.trim().slice(-1000) || `Worker exited with code ${exitCode}`;
-    else if (!turnCompleted) errorMessage = 'Missing turn.completed';
-    else if (schemaFailed) errorMessage = 'schema_validation_failed';
-    else if (readOnlyMutated) errorMessage = 'Read-only run unexpectedly modified workspace files';
-    else if (failedHost) errorMessage = `Host verification failed on: ${failedHost.command}`;
-    else if (blockingGitError) errorMessage = gitAudit.error;
+    let terminationReason = overallOk ? 'completed' : 'failed';
+    const secondaryErrors = [];
+    if (userCancelled) {
+      errorMessage = 'user_cancelled';
+      terminationReason = 'user_cancelled';
+    } else if (spawnErr) {
+      errorMessage = spawnErr.message;
+      terminationReason = terminationUnconfirmed ? 'unconfirmed_process_termination' : 'spawn_error';
+    } else if (timedOut) {
+      errorMessage = `Wall timeout exceeded (${effective.timeoutSeconds}s)`;
+      terminationReason = 'wall_timeout';
+    } else if (idleTimedOut) {
+      errorMessage = `Idle timeout exceeded (${effective.idleTimeoutSeconds}s)`;
+      terminationReason = 'idle_timeout';
+    } else if (loopBroken) {
+      errorMessage = `Repeated failing command loop (${repeatFailCount}x)`;
+      terminationReason = 'repeat_failure_loop';
+    } else if (failedMessage) {
+      errorMessage = failedMessage;
+      terminationReason = circuitBreaker || 'turn_failed';
+    } else if (priorFailedExit) {
+      errorMessage = lastEventError || stderrTail.trim().slice(-1000) || `Worker exited with code ${exitCodeBeforeReap ?? exitSignalBeforeReap}`;
+      terminationReason = 'worker_nonzero_exit';
+    } else if (postTurnReaped && !confirmedPostTurnReap) {
+      errorMessage = 'post_turn_reaped';
+      terminationReason = 'post_turn_reaped';
+    } else if (!exitedCleanly && !confirmedPostTurnReap) {
+      errorMessage = lastEventError || stderrTail.trim().slice(-1000) || `Worker exited with code ${exitCode}`;
+      terminationReason = 'worker_nonzero_exit';
+    } else if (!turnCompleted) {
+      errorMessage = 'Missing turn.completed';
+      terminationReason = 'missing_turn_completed';
+    } else if (schemaFailed) {
+      errorMessage = 'schema_validation_failed';
+      terminationReason = 'schema_validation_failed';
+    } else if (readOnlyMutated) {
+      errorMessage = 'Read-only run unexpectedly modified workspace files';
+      terminationReason = 'read_only_workspace_mutated';
+    } else if (failedHost) {
+      errorMessage = `Host verification failed on: ${failedHost.command}`;
+      terminationReason = failedHost.failureKind || 'host_verify_failed';
+    } else if (blockingGitError) {
+      errorMessage = gitAudit.error;
+      terminationReason = 'git_audit_error';
+    } else if (effective.strictScope && !scopeOk) {
+      errorMessage = 'Strict scope check failed';
+      terminationReason = 'scope_violation';
+    }
+
+    if (!overallOk) {
+      if (postTurnReaped && errorMessage !== 'post_turn_reaped') secondaryErrors.push('post_turn_reaped');
+      if (driverResult.lastReconnectError && !String(errorMessage || '').includes(driverResult.lastReconnectError)) {
+        secondaryErrors.push(driverResult.lastReconnectError);
+      }
+      if (lastEventError && lastEventError !== errorMessage) secondaryErrors.push(lastEventError.slice(0, 300));
+      if (gitAudit.turn_changed_files.length > 0 && !readOnly) {
+        warnings.push(`failed_turn_left_workspace_changes:${gitAudit.turn_changed_files.length}`);
+      }
+    }
+
+    const threadIsEphemeral = isEphemeral || driverResult.threadEphemeral === true;
+    const threadHasPersistedRollout = !threadIsEphemeral && !(driver.backend === 'app-server' && driverResult.threadPath === null && driverResult.threadEphemeral === true);
 
     const measured = measureUsage(usage, resumeThreadId, activeThreadId, existingBinding?.lastThreadUsage, driver.usageScope);
     if (measured.reason && resumeThreadId) warnings.push(`turn_usage_unavailable:${measured.reason}`);
@@ -1401,6 +1677,19 @@ async function cmdRun(flags) {
         if (driver.provider === 'codex' && legacyKey !== sessionKey && Object.hasOwn(all, legacyKey)) {
           delete all[legacyKey];
         }
+        let nextThreadId = activeThreadId || null;
+        if (circuitBreaker === 'missing_rollout' || driverResult.threadEphemeral === true) {
+          nextThreadId = flags.session && prev.threadId && prev.threadId !== activeThreadId ? prev.threadId : null;
+        } else if (circuitBreaker === 'thread_active_writer' && prev.threadId) {
+          nextThreadId = prev.threadId;
+        }
+        const dirtyTruncated = afterSnap.dirtyFiles.length > MAX_SESSION_DIRTY_FILES;
+        const savedDirtyFiles = dirtyTruncated
+          ? afterSnap.dirtyFiles.slice(0, MAX_SESSION_DIRTY_FILES)
+          : afterSnap.dirtyFiles;
+        const savedDirtyFingerprints = dirtyTruncated
+          ? Object.fromEntries(savedDirtyFiles.filter((f) => Object.hasOwn(afterSnap.fingerprints, f)).map((f) => [f, afterSnap.fingerprints[f]]))
+          : afterSnap.fingerprints;
         all[sessionKey] = {
           sessionKey,
           provider: driver.provider,
@@ -1408,19 +1697,20 @@ async function cmdRun(flags) {
           repoRoot: repoKeyRoot,
           cwd: workingCwd,
           slot,
-          threadId: activeThreadId || null,
+          threadId: nextThreadId,
           lastSandbox,
           preReadOnlySandbox: lastSandbox === 'read-only' && ['workspace-write', 'danger-full-access'].includes(priorWrite)
             ? priorWrite : null,
           lastModel: meta.model,
           lastEffort: meta.effort,
           lastCodexBin: selectedBin.path,
-          lastThreadUsage: activeThreadId && measured.session ? { threadId: activeThreadId, ...usage } : null,
+          lastThreadUsage: nextThreadId && measured.session ? { threadId: nextThreadId, ...usage } : null,
           turnCount: (continuing ? prev.turnCount || 0 : 0) + 1,
           consecutiveFailures,
           lastHead: afterSnap.head,
-          lastDirtyFiles: afterSnap.dirtyFiles,
-          lastDirtyFingerprints: afterSnap.fingerprints,
+          lastDirtyFiles: savedDirtyFiles,
+          lastDirtyFingerprints: savedDirtyFingerprints,
+          ...(dirtyTruncated ? { lastDirtyFilesTruncated: true, lastDirtyFilesTotal: afterSnap.dirtyFiles.length } : {}),
           lastJobId: jobId,
           updatedAt: new Date().toISOString(),
         };
@@ -1440,11 +1730,6 @@ async function cmdRun(flags) {
 
     const truncatedBrief = truncateMarkdownSafe(fullLastMessage, effective.maxBriefChars);
     const { turn_patch, ...auditSummary } = gitAudit;
-    const scopeOk =
-      !readOnlyMutated &&
-      gitAudit.unexpected_changed_files.length === 0 &&
-      gitAudit.outside_repo_edits.length === 0 &&
-      !(gitAudit.host_verify_unexpected_files?.length);
     const workerSummary = {
       id: driver.id,
       provider: driver.provider,
@@ -1456,10 +1741,15 @@ async function cmdRun(flags) {
       model: meta.model,
       effort: meta.effort,
       sandbox: effective.sandbox,
+      requested_sandbox: effective.sandbox,
+      effective_sandbox: resolvedEffectiveSandbox,
     };
     const summary = {
       ok: overallOk,
+      execution_ok: executionOk,
+      verify_ok: verifyOk,
       scope_ok: scopeOk,
+      deliverable_ok: deliverableOk,
       job_id: jobId,
       mode,
       slot,
@@ -1478,6 +1768,8 @@ async function cmdRun(flags) {
         model: workerSummary.model,
         effort: workerSummary.effort,
         sandbox: workerSummary.sandbox,
+        requested_sandbox: workerSummary.requested_sandbox,
+        effective_sandbox: workerSummary.effective_sandbox,
       },
       thread_id: activeThreadId,
       thread_title: titleApplied,
@@ -1495,9 +1787,9 @@ async function cmdRun(flags) {
       last_message: structuredOutput
         ? '(parsed into structured field; full raw text in artifacts.result_file)'
         : truncatedBrief.text,
-      last_message_truncated: truncatedBrief.truncated,
+      last_message_truncated: structuredOutput ? false : truncatedBrief.truncated,
       last_message_total_chars: truncatedBrief.totalChars,
-      last_message_next_offset: truncatedBrief.nextOffset,
+      last_message_next_offset: structuredOutput ? null : truncatedBrief.nextOffset,
       failed_commands: failedCommands.length ? failedCommands.slice(-5) : undefined,
       warnings,
       circuit_breaker:
@@ -1505,17 +1797,25 @@ async function cmdRun(flags) {
       retry_recommended: circuitBreaker ? false : consecutiveFailures < 3,
       consecutive_failures: consecutiveFailures,
       error: errorMessage,
+      error_detail: overallOk
+        ? null
+        : {
+            root_error: errorMessage,
+            termination_reason: terminationReason,
+            reconnect_events: driverResult.reconnectEvents || 0,
+            secondary_errors: secondaryErrors,
+          },
       windows_hint: winHint,
       artifacts: {
         job_dir: jobDir,
         result_file: resultFile,
         turn_patch_file: turn_patch ? patchFile : null,
         progress_log: progressFile,
-        reasoning_file: reasoningFile,
+        reasoning_file: fs.existsSync(reasoningFile) ? reasoningFile : null,
         structured_file: fs.existsSync(structuredFile) ? structuredFile : null,
         summary_file: summaryFile,
       },
-      takeover_command: driver.takeover(selectedBin.path, activeThreadId, workingCwd),
+      takeover_command: threadHasPersistedRollout ? driver.takeover(selectedBin.path, activeThreadId, workingCwd) : null,
     };
 
     writeJsonAtomic(summaryFile, summary);
@@ -1612,6 +1912,31 @@ async function cmdSessions(flags) {
     return;
   }
 
+  if (flags.prune) {
+    const rawDays = flags.days ?? 14;
+    if (!/^\d+$/.test(String(rawDays)) || !Number.isSafeInteger(Number(rawDays))) {
+      fail('--days must be a finite non-negative integer');
+    }
+    const maxAgeMs = Number(rawDays) * 86_400_000;
+    const now = Date.now();
+    let pruned = 0;
+    let remaining = 0;
+    updateSessions(runsHome, (all) => {
+      for (const [k, entry] of Object.entries(all)) {
+        const updatedMs = Date.parse(entry?.updatedAt || '');
+        const isDeadNull = entry && !entry.threadId && (entry.consecutiveFailures || 0) > 0;
+        const isExpired = Number.isFinite(updatedMs) && maxAgeMs > 0 && now - updatedMs >= maxAgeMs;
+        if (isDeadNull || isExpired) {
+          delete all[k];
+          pruned += 1;
+        }
+      }
+      remaining = Object.keys(all).length;
+    });
+    printJson({ ok: true, action: 'prune', days: Number(rawDays), pruned, remaining });
+    return;
+  }
+
   const all = loadSessions(runsHome);
   let entries = Object.values(all);
   if (flags.provider) {
@@ -1701,40 +2026,97 @@ function cmdGc(flags) {
   };
   const keep = count('keep', 30);
   const maxAgeMs = count('days', 14) * 86_400_000;
+  const maxMb = flags['max-mb'] !== undefined ? count('max-mb', 0) : 0;
+  const dryRun = Boolean(flags['dry-run']);
+  const pruneSessions = Boolean(flags['prune-sessions']);
   const runsHome = resolveRunsHome();
   const jobsDir = path.join(runsHome, 'jobs');
   if (!fs.existsSync(jobsDir)) {
     printJson({ ok: true, removed: 0, kept: 0 });
     return;
   }
+
+  let prunedSessions = 0;
+  const now = Date.now();
+  if (pruneSessions && !dryRun && fs.existsSync(sessionsFilePath(runsHome))) {
+    updateSessions(runsHome, (all) => {
+      for (const [k, entry] of Object.entries(all)) {
+        const updatedMs = Date.parse(entry?.updatedAt || '');
+        const isDeadNull = entry && !entry.threadId && (entry.consecutiveFailures || 0) > 0;
+        const isExpired = Number.isFinite(updatedMs) && maxAgeMs > 0 && now - updatedMs >= maxAgeMs;
+        if (isDeadNull || isExpired) {
+          delete all[k];
+          prunedSessions += 1;
+        }
+      }
+    });
+  }
+
   const sessions = loadSessions(runsHome);
   const protectedIds = new Set(Object.values(sessions).map((s) => s.lastJobId).filter(Boolean));
 
   const jobs = fs.readdirSync(jobsDir, { withFileTypes: true }).filter((d) => d.isDirectory());
+  let reconciledOrphans = 0;
+  const dirBytes = (dir) => {
+    let sum = 0;
+    try {
+      for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+        const p = path.join(dir, ent.name);
+        if (ent.isFile()) sum += fs.statSync(p).size;
+      }
+    } catch {
+      // Ignore transient stat errors.
+    }
+    return sum;
+  };
   const entries = jobs
     .map((d) => {
       const full = path.join(jobsDir, d.name);
       const file = path.join(full, 'meta.json');
       if (!fs.lstatSync(file, { throwIfNoEntry: false })?.isFile()) return null;
-      const meta = readJsonSoft(file, null);
-      if (meta?.job_id !== d.name || !['completed', 'failed'].includes(meta.status)) return null;
+      let meta = readJsonSoft(file, null);
+      if (meta?.job_id !== d.name) return null;
+      if (meta.status === 'running' && Number.isInteger(meta.pid) && meta.pid > 0 && !isProcessAlive(meta.pid)) {
+        if (!dryRun && reconcileOrphanJob(runsHome, d.name)) {
+          reconciledOrphans += 1;
+          meta = readJsonSoft(file, meta);
+        }
+      }
+      if (!['completed', 'failed', 'aborted'].includes(meta.status)) return null;
       const stat = fs.statSync(full);
-      return { id: d.name, full, mtimeMs: stat.mtimeMs };
+      return { id: d.name, full, mtimeMs: stat.mtimeMs, bytes: maxMb > 0 ? dirBytes(full) : 0 };
     })
     .filter(Boolean)
     .sort((a, b) => b.mtimeMs - a.mtimeMs);
 
-  let removed = 0;
-  const now = Date.now();
+  const removedSet = new Set();
+  let totalBytes = maxMb > 0 ? entries.reduce((acc, item) => acc + item.bytes, 0) : 0;
+  const maxBytes = maxMb * 1024 * 1024;
   for (let i = 0; i < entries.length; i++) {
     const item = entries[i];
     if (i < keep) continue;
     if (protectedIds.has(item.id)) continue;
     if (maxAgeMs > 0 && now - item.mtimeMs < maxAgeMs) continue;
-    fs.rmSync(item.full, { recursive: true, force: true });
-    removed += 1;
+    if (!dryRun) fs.rmSync(item.full, { recursive: true, force: true });
+    removedSet.add(item.id);
+    totalBytes = Math.max(0, totalBytes - item.bytes);
   }
-  printJson({ ok: true, removed, kept: jobs.length - removed });
+  if (maxBytes > 0 && totalBytes > maxBytes) {
+    // Evict oldest unprotected finished jobs first until within --max-mb budget.
+    for (let i = entries.length - 1; i >= 0 && totalBytes > maxBytes; i--) {
+      const item = entries[i];
+      if (removedSet.has(item.id) || protectedIds.has(item.id)) continue;
+      if (!dryRun) fs.rmSync(item.full, { recursive: true, force: true });
+      removedSet.add(item.id);
+      totalBytes = Math.max(0, totalBytes - item.bytes);
+    }
+  }
+  const removed = removedSet.size;
+  const res = { ok: true, removed, kept: jobs.length - removed };
+  if (dryRun) res.dry_run = true;
+  if (pruneSessions) res.pruned_sessions = prunedSessions;
+  if (reconciledOrphans > 0) res.reconciled_orphans = reconciledOrphans;
+  printJson(res);
 }
 
 export async function runCli(argv = process.argv.slice(2)) {
@@ -1743,11 +2125,12 @@ export async function runCli(argv = process.argv.slice(2)) {
     showHelp();
     return;
   }
-  const { positionals, flags } = parseArgv(rest);
+  const { positionals, flags } = parseArgv(rest, sub);
   if (flags.help) {
     showHelp();
     return;
   }
+  validateFlagsForSubcommand(sub, flags);
 
   switch (sub) {
     case 'doctor':

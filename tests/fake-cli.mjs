@@ -35,9 +35,23 @@ if (args[0] === 'app-server' && args.includes('--help')) {
       if (msg.method === 'initialize') {
         send({ id: msg.id, result: { userAgent: 'mock/1.2.3', platformOs: process.platform } });
       } else if (msg.method === 'thread/start' || msg.method === 'thread/resume') {
+        if (options.threadRpcError) {
+          send({ id: msg.id, error: { code: -32600, message: options.threadRpcError } });
+          continue;
+        }
         const tid = options.thread || msg.params?.threadId || 'thread-as-1';
-        send({ id: msg.id, result: { thread: { id: tid, source: 'vscode' } } });
-        send({ method: 'thread/started', params: { thread: { id: tid, source: 'vscode' } } });
+        const threadObj = {
+          id: tid,
+          source: 'vscode',
+          ...(options.threadEphemeral !== undefined ? { ephemeral: options.threadEphemeral } : {}),
+          ...(options.threadPath !== undefined ? { path: options.threadPath } : {}),
+        };
+        const res = {
+          thread: threadObj,
+          ...(options.reportedSandbox ? { sandbox: { type: options.reportedSandbox } } : {}),
+        };
+        send({ id: msg.id, result: res });
+        send({ method: 'thread/started', params: { thread: threadObj } });
       } else if (msg.method === 'thread/name/set') {
         if (options.failNameSet) {
           send({ id: msg.id, error: { code: -32000, message: 'name unsupported' } });
@@ -57,12 +71,21 @@ if (args[0] === 'app-server' && args.includes('--help')) {
         send({ method: 'turn/started', params: { threadId: tid, turn: { id: turnId, status: 'inProgress', items: [] } } });
         if (options.stderr) console.error(options.stderr);
         for (const f of options.remove || []) fs.unlinkSync(f);
-        for (const [file, value] of Object.entries(options.files || {})) fs.writeFileSync(file, value);
+        for (const [file, value] of Object.entries(options.files || {})) {
+          fs.mkdirSync(path.dirname(file), { recursive: true });
+          fs.writeFileSync(file, value);
+        }
         if (options.serverRequest) {
           send({ id: 'srv-1', method: options.serverRequest, params: { threadId: tid, turnId } });
           await delay(30);
         }
-        for (const notif of options.notifications || []) send(notif);
+        for (const notif of options.notifications || []) {
+          if (notif && typeof notif === 'object' && notif.__delayMs) {
+            await delay(notif.__delayMs);
+            continue;
+          }
+          send(notif);
+        }
         if (options.usage !== null) {
           const u = options.usage ?? { inputTokens: 1000, cachedInputTokens: 900, outputTokens: 100, cacheWriteInputTokens: 0, reasoningOutputTokens: 10, totalTokens: 1100 };
           send({ method: 'thread/tokenUsage/updated', params: { threadId: tid, turnId, tokenUsage: { total: u, last: u } } });
@@ -84,15 +107,17 @@ if (args[0] === 'app-server' && args.includes('--help')) {
               },
             });
           } else {
-            send({
-              method: 'item/completed',
-              params: {
-                threadId: tid,
-                turnId,
-                completedAtMs: Date.now(),
-                item: { id: 'msg-1', type: 'agentMessage', text, phase: 'final_answer' },
-              },
-            });
+            if (options.skipFinalAnswer !== true) {
+              send({
+                method: 'item/completed',
+                params: {
+                  threadId: tid,
+                  turnId,
+                  completedAtMs: Date.now(),
+                  item: { id: 'msg-1', type: 'agentMessage', text, phase: 'final_answer' },
+                },
+              });
+            }
             send({
               method: 'turn/completed',
               params: { threadId: tid, turn: { id: turnId, status: 'completed', items: [] } },
@@ -125,7 +150,10 @@ if (args[0] === 'app-server' && args.includes('--help')) {
   for (const event of options.events || []) emit(event);
   if (options.stderr) console.error(options.stderr);
   for (const f of options.remove || []) fs.unlinkSync(f);
-  for (const [file, value] of Object.entries(options.files || {})) fs.writeFileSync(file, value);
+  for (const [file, value] of Object.entries(options.files || {})) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, value);
+  }
   if (options.pauses) {
     for (let i = 0; i < options.pauses; i++) {
       process.stdout.write('x');

@@ -51,8 +51,8 @@ node ~/.gemini/config/skills/SuHelm/scripts/watch.mjs --bell
 ## 几个关键机制
 
 - 后台执行结束时通过 Antigravity 原生任务回调返回精简 JSON，完整推理过程、事件流和 `turn.patch` 落在 `~/.suhelm/jobs/`，不会撑爆主对话上下文。
-- 改动检查基于原生 Git（同时比对工作区和暂存区，包括 `MM → MM` 这类同状态暂存修改），不依赖模型口头汇报；`dev` 模式下的 `--verify-cmd` 会在宿主机重新执行一遍。
-- 只读模式（`audit` / `plan-review` / `review` / `research`，以及 `dev --sandbox read-only`）在结束后会校验工作区，只要检测到任何文件变动就会直接判失败；同一会话从只读切回写模式时会自动恢复之前的写权限。
+- 改动检查基于原生 Git（同时比对工作区和暂存区，包括 `MM → MM` 这类同状态暂存修改，并支持分批 pathspec 规避 Windows 命令行长度限制），不依赖模型口头汇报；`dev` 模式下的 `--verify-cmd` 会在宿主机重新执行一遍（支持 `--verify-shell auto|pwsh|powershell|cmd|sh` 自动适配 Windows `call` / `&&` 与编码清洗），并拆分 `execution_ok` / `verify_ok` / `scope_ok` / `deliverable_ok` 四态门禁。
+- 只读模式（`audit` / `plan-review` / `review` / `research`，以及 `dev --sandbox read-only`）在线程启动时校验服务端实际返回的 `effective_sandbox` 防止静默提权，并在结束后区分 Worker 自身写入与并发外部工作区漂移；同一会话从只读切回写模式时会自动恢复之前的写权限。
 - 默认走官方 `codex app-server` 协议，非匿名会话会写入桌面端可见来源并自动生成短标题；如果更习惯轻量 CLI，可以用 `--backend exec` 或在配置里切默认驱动。
 - 保留 `~/.codex/config.toml` 配置，不屏蔽 Codex 内部子代理；脚本不会自动读取 `~/.codex/auth.json`，`turn.patch` 也会跳过常见的密钥与 `.env` 文件名。
 - 会话绑定按 `(repo, provider, slot)` 隔离，同时保留按仓库维度的写锁和 `SUHELM_DEPTH` 递归深度限制，避免多模型同时写同一个工作区或互相递归调用。
@@ -76,9 +76,9 @@ node ~/.gemini/config/skills/SuHelm/scripts/suhelm.mjs config set modeDefaults.r
 
 # 分页查看历史产物、会话列表、隔离工作树和清理旧记录
 node ~/.gemini/config/skills/SuHelm/scripts/suhelm.mjs inspect <job_id> --section last_message --offset 0
-node ~/.gemini/config/skills/SuHelm/scripts/suhelm.mjs sessions
+node ~/.gemini/config/skills/SuHelm/scripts/suhelm.mjs sessions --prune --days 14
 node ~/.gemini/config/skills/SuHelm/scripts/suhelm.mjs worktree list
-node ~/.gemini/config/skills/SuHelm/scripts/suhelm.mjs gc --keep 30 --days 14
+node ~/.gemini/config/skills/SuHelm/scripts/suhelm.mjs gc --keep 30 --days 14 --max-mb 1024 --prune-sessions
 ```
 
 <details>

@@ -118,7 +118,10 @@ export function runCodexExecTurn({
     let loopBroken = false;
     let turnCompleted = false;
     let activeThreadId = resumeSessionId || null;
-    let lastActivityMs = Date.now();
+    let lastProgressMs = Date.now();
+    let prevProgressMs = lastProgressMs;
+    let reconnectEvents = 0;
+    let lastReconnectError = null;
     let idleWarned = false;
     let stderrTail = '';
 
@@ -158,6 +161,8 @@ export function runCodexExecTurn({
         sessionId: activeThreadId,
         activeThreadId,
         titleApplied: null,
+        reconnectEvents,
+        lastReconnectError,
         stderrTail,
       });
     };
@@ -177,11 +182,11 @@ export function runCodexExecTurn({
     };
 
     const handleEventLine = (line) => {
-      lastActivityMs = Date.now();
-      idleWarned = false;
       onRawLine?.(line);
 
       if (!line.startsWith('{')) {
+        lastProgressMs = Date.now();
+        idleWarned = false;
         onProgress?.(`[raw] ${line.slice(0, 200)}`);
         return;
       }
@@ -193,6 +198,21 @@ export function runCodexExecTurn({
       }
 
       const type = typeof obj.type === 'string' ? obj.type : '';
+      if (type === 'error') {
+        const msg =
+          (typeof obj.error?.message === 'string' && obj.error.message) ||
+          (typeof obj.message === 'string' && obj.message) ||
+          line.slice(0, 300);
+        if (/Reconnecting\.\.\.|responseStreamDisconnected|stream disconnected|idle timeout waiting for websocket/i.test(msg)) {
+          reconnectEvents += 1;
+          lastReconnectError = msg.slice(0, 240);
+          lastProgressMs = prevProgressMs;
+        }
+        onEventError?.(msg);
+        return;
+      }
+      lastProgressMs = Date.now();
+      idleWarned = false;
       if (type === 'thread.started' && typeof obj.thread_id === 'string') {
         activeThreadId = obj.thread_id;
         onSessionId?.(activeThreadId);
@@ -322,13 +342,13 @@ export function runCodexExecTurn({
     cancelSignal?.addEventListener('abort', stopChild, { once: true });
 
     child.stdout?.on('data', (chunk) => {
-      lastActivityMs = Date.now();
+      prevProgressMs = lastProgressMs;
+      lastProgressMs = Date.now();
       idleWarned = false;
       stdoutSplitter.push(chunk);
     });
 
     child.stderr?.setEncoding('utf8').on('data', (chunk) => {
-      lastActivityMs = Date.now();
       stderrTail = (stderrTail + chunk).slice(-6000);
       for (const l of chunk.split(/\r?\n/)) {
         const t = l.trim();
@@ -346,15 +366,15 @@ export function runCodexExecTurn({
     }
 
     idleCheckInterval = setInterval(() => {
-      const idleSec = Math.floor((Date.now() - lastActivityMs) / 1000);
+      const idleSec = Math.floor((Date.now() - lastProgressMs) / 1000);
       if (effective.idleTimeoutSeconds > 0 && idleSec >= effective.idleTimeoutSeconds) {
         idleTimedOut = true;
-        onProgress?.(`[idle-timeout] no activity for ${idleSec}s, killing process tree`);
+        onProgress?.(`[idle-timeout] no model progress for ${idleSec}s (reconnects=${reconnectEvents}), killing process tree`);
         stopChild();
       } else if (!idleWarned && idleSec >= 600) {
         idleWarned = true;
         onWarning?.(`long_idle_${idleSec}s`);
-        onProgress?.(`[warn] idle ${idleSec}s (possible stall or long subagent/build)`);
+        onProgress?.(`[warn] idle ${idleSec}s (reconnects=${reconnectEvents}, possible stall or long subagent/build)`);
       }
     }, Math.min(10_000, (effective.idleTimeoutSeconds || 10) * 1000));
     idleCheckInterval.unref();

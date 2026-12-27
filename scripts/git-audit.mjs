@@ -195,7 +195,10 @@ function streamStageSnapshot(root, timeoutMs = 30_000) {
 /**
  * Native Git zero-full-scan workspace snapshot (with separate index baseline for MM->MM detection).
  */
-export async function captureWorkspaceSnapshot(cwd, { readOnly = false, captureBaseline = !readOnly, captureStage = readOnly } = {}) {
+export async function captureWorkspaceSnapshot(
+  cwd,
+  { readOnly = false, captureBaseline = !readOnly, captureStage = readOnly, untrackedMode = readOnly ? 'normal' : 'all' } = {},
+) {
   const probe = await probeGitRoot(cwd);
   const snapshot = {
     isGitRepo: probe.isGitRepo,
@@ -207,6 +210,7 @@ export async function captureWorkspaceSnapshot(cwd, { readOnly = false, captureB
     indexStageHash: null,
     indexStageMap: null,
     readOnly,
+    untrackedMode,
     status: Object.create(null),
     signatures: Object.create(null),
     fingerprints: Object.create(null),
@@ -220,7 +224,7 @@ export async function captureWorkspaceSnapshot(cwd, { readOnly = false, captureB
   const tasks = [
     runGit(probe.root, ['symbolic-ref', '--quiet', '--short', 'HEAD'], [0, 1]),
     runGit(probe.root, ['rev-parse', '--verify', '--quiet', 'HEAD'], [0, 1]),
-    runGit(probe.root, ['status', '--porcelain=v1', '-z', readOnly ? '--untracked-files=normal' : '--untracked-files=all']),
+    runGit(probe.root, ['status', '--porcelain=v1', '-z', `--untracked-files=${untrackedMode}`]),
   ];
   if (captureStage) {
     tasks.push(streamStageSnapshot(probe.root));
@@ -413,7 +417,27 @@ export function runGitDiffStream(cwd, args, maxBytes, timeoutMs = 15_000) {
 }
 
 const PATCH_LIMIT = 2 * 1024 * 1024;
+const PATHSPEC_CHUNK_CHARS = 16 * 1024;
 const SENSITIVE_NAME = /^(?:\.env(?:\..*)?|\.(?:npmrc|netrc)|_netrc|auth\.json|id_(?:rsa|ed25519|ecdsa|dsa)(?:\..*)?|.*\.(?:pem|key|p12|pfx|jks|keystore|kdbx)|credentials.*|.*\.secret(?:\..*)?)$/i;
+
+export function chunkPathspecs(files, maxChars = PATHSPEC_CHUNK_CHARS) {
+  const chunks = [];
+  let cur = [];
+  let curLen = 0;
+  for (const f of files) {
+    const spec = `:(literal)${f}`;
+    const addLen = spec.length + 4;
+    if (cur.length && curLen + addLen > maxChars) {
+      chunks.push(cur);
+      cur = [];
+      curLen = 0;
+    }
+    cur.push(spec);
+    curLen += addLen;
+  }
+  if (cur.length) chunks.push(cur);
+  return chunks;
+}
 
 function formatNewFileUnifiedPatch(relFile, absPath, stat, maxBytes) {
   const link = stat.isSymbolicLink();
@@ -466,22 +490,32 @@ export async function collectTurnPatch(root, baselineRef, changedFiles, beforeUn
   const files = changedFiles.filter((f) => !SENSITIVE_NAME.test(path.basename(f)));
   const trackedSet = new Set();
   if (baselineRef && files.length) {
-    const tree = await runGit(root, [
-      'ls-tree', '-r', '--name-only', '-z', baselineRef, '--',
-      ...files.map((f) => `:(literal)${f}`),
-    ]);
-    if (!tree.ok) throw new Error(tree.error);
-    for (const f of tree.stdout.split('\0')) {
-      if (f && !SENSITIVE_NAME.test(path.basename(f))) trackedSet.add(f);
+    for (const chunk of chunkPathspecs(files)) {
+      const tree = await runGit(root, ['ls-tree', '-r', '--name-only', '-z', baselineRef, '--', ...chunk]);
+      if (!tree.ok) throw new Error(tree.error);
+      for (const f of tree.stdout.split('\0')) {
+        if (f && !SENSITIVE_NAME.test(path.basename(f))) trackedSet.add(f);
+      }
     }
     if (trackedSet.size) {
-      const res = await runGitDiffStream(root, [
-        'diff', '--binary', '--no-color', '--no-ext-diff', '--no-textconv', baselineRef, '--',
-        ...[...trackedSet].sort().map((f) => `:(literal)${f}`),
-      ], remaining);
-      if (!res.ok) throw new Error(res.error);
-      append(res.content);
-      truncated = res.truncated;
+      const sortedTracked = [...trackedSet].sort();
+      for (const chunk of chunkPathspecs(sortedTracked)) {
+        if (truncated || remaining <= 0) {
+          truncated = true;
+          break;
+        }
+        const res = await runGitDiffStream(
+          root,
+          ['diff', '--binary', '--no-color', '--no-ext-diff', '--no-textconv', baselineRef, '--', ...chunk],
+          remaining,
+        );
+        if (!res.ok) throw new Error(res.error);
+        append(res.content);
+        if (res.truncated) {
+          truncated = true;
+          break;
+        }
+      }
     }
   }
 
@@ -575,8 +609,31 @@ export async function collectCommittedDiffFiles(root, fromSha, toSha, limit = 30
   return { files: all.slice(0, limit), total: all.length };
 }
 
+function isPathWithinAbsDir(targetAbs, dirAbs) {
+  const rel = path.relative(dirAbs, targetAbs);
+  if (!rel) return true;
+  if (path.isAbsolute(rel)) return false;
+  const norm = process.platform === 'win32' ? rel.replace(/\\/g, '/') : rel;
+  return norm !== '..' && !norm.startsWith('../');
+}
+
+function splitAllowedOutsidePaths(outsidePaths, allowedOutsideDirs = []) {
+  if (!outsidePaths.length || !allowedOutsideDirs.length) {
+    return { disallowed: outsidePaths, allowed: [] };
+  }
+  const canonDirs = allowedOutsideDirs.map((d) => safeRealpath(d));
+  const disallowed = [];
+  const allowed = [];
+  for (const p of outsidePaths) {
+    const abs = safeRealpath(p);
+    if (canonDirs.some((d) => isPathWithinAbsDir(abs, d))) allowed.push(p);
+    else disallowed.push(p);
+  }
+  return { disallowed, allowed };
+}
+
 export async function auditTurnChanges({
-  before, after, allowedPaths, cwd, touchedPathsFromEvents = [], originalRoot, lightweight = false,
+  before, after, allowedPaths, allowedOutsideDirs = [], cwd, touchedPathsFromEvents = [], originalRoot, lightweight = false,
 }) {
   const root = before.root || after.root;
   const audit = {
@@ -594,6 +651,7 @@ export async function auditTurnChanges({
     removed_untracked_files: [],
     edited_ignored_files: [],
     outside_repo_edits: [],
+    allowed_outside_edits: [],
     unexpected_changed_files: [],
     directory_boundaries: [],
     diff_stat: '',
@@ -607,9 +665,14 @@ export async function auditTurnChanges({
   if (!before.isGitRepo) {
     audit.status = 'unsupported';
     audit.coverage = 'non_git_event_only';
-    const paths = audit.touched_files_from_events.map((p) => path.relative(cwd, path.resolve(cwd, p)));
-    audit.outside_repo_edits = paths.filter((p) => !normalizePosixRel(p)).map((p) => path.resolve(cwd, p));
-    audit.unexpected_changed_files = findUnexpectedChangedFiles(paths, allowedPaths, cwd, cwd);
+    const rels = audit.touched_files_from_events.map((p) => path.relative(cwd, path.resolve(cwd, p)));
+    const rawOutside = rels.filter((p) => !normalizePosixRel(p)).map((p) => path.resolve(cwd, p));
+    const split = splitAllowedOutsidePaths(rawOutside, allowedOutsideDirs);
+    audit.outside_repo_edits = split.disallowed;
+    audit.allowed_outside_edits = split.allowed;
+    const allowedOutsideSet = new Set(split.allowed.map((p) => safeRealpath(p)));
+    const scopedRels = rels.filter((p) => !allowedOutsideSet.has(safeRealpath(path.resolve(cwd, p))));
+    audit.unexpected_changed_files = findUnexpectedChangedFiles(scopedRels, allowedPaths, cwd, cwd);
     return audit;
   }
 
@@ -624,7 +687,9 @@ export async function auditTurnChanges({
     audit.staged_changed_files = stagedChanged;
     audit.turn_changed_files = [...new Set([...wtChanged, ...stagedChanged])].sort();
     audit.edited_ignored_files = ignored.ignored;
-    audit.outside_repo_edits = ignored.outsideRepo;
+    const split = splitAllowedOutsidePaths(ignored.outsideRepo, allowedOutsideDirs);
+    audit.outside_repo_edits = split.disallowed;
+    audit.allowed_outside_edits = split.allowed;
     if (ignored.error) coreErrors.push(ignored.error);
   } catch (err) {
     coreErrors.push(err.message);
@@ -649,18 +714,28 @@ export async function auditTurnChanges({
 
   if (!before.readOnly && !lightweight && files.length) {
     if (before.baseline) {
-      const stat = await runGit(root, [
-        'diff', '--stat', '--no-ext-diff', '--no-textconv', before.baseline, '--',
-        ...files.map((f) => `:(literal)${f}`),
-      ]);
-      if (stat.ok) audit.diff_stat = stat.stdout.trim();
-      else auxErrors.push(stat.error);
+      const statChunks = [];
+      for (const chunk of chunkPathspecs(files)) {
+        const stat = await runGit(root, [
+          'diff', '--stat', '--no-ext-diff', '--no-textconv', before.baseline, '--',
+          ...chunk,
+        ]);
+        if (stat.ok) {
+          if (stat.stdout.trim()) statChunks.push(stat.stdout.trim());
+        } else {
+          auxErrors.push(stat.error);
+          break;
+        }
+      }
+      audit.diff_stat = statChunks.join('\n');
     }
     try {
       audit.turn_patch = await collectTurnPatch(root, before.baseline, files, before.untracked);
+      audit.turn_patch_truncated = audit.turn_patch.includes('...(turn.patch truncated at size limit)');
     } catch (err) {
       auxErrors.push(`turn.patch: ${err.message}`);
       audit.turn_patch = `# turn.patch error: ${err.message}\n`;
+      audit.turn_patch_truncated = false;
     }
   }
   const allErrors = [...coreErrors, ...auxErrors];
