@@ -5,6 +5,7 @@ import {
   formatConfigOverride,
   formatTakeoverCommand,
   formatWindowsSandboxHint,
+  isSubagentItemType,
   probeCodexCapabilities,
   probeNoDaemonSupport,
   readCodexDefaults,
@@ -116,14 +117,23 @@ export function runCodexExecTurn({
     let timedOut = false;
     let idleTimedOut = false;
     let loopBroken = false;
+    let reconnectLoopBroken = false;
     let turnCompleted = false;
     let activeThreadId = resumeSessionId || null;
     let lastProgressMs = Date.now();
-    let prevProgressMs = lastProgressMs;
     let reconnectEvents = 0;
+    let consecutiveReconnects = 0;
     let lastReconnectError = null;
+    let oversizedLinesDropped = 0;
     let idleWarned = false;
     let stderrTail = '';
+    let explicitFinalAnswer = '';
+    let unphasedCandidate = '';
+    let pendingLineHead = '';
+    let pendingLineBytes = 0;
+    const maxConsecutiveReconnects = Number.isFinite(effective.maxConsecutiveReconnects)
+      ? effective.maxConsecutiveReconnects
+      : 8;
 
     let postTurnTimer = null;
     let wallTimer = null;
@@ -131,11 +141,27 @@ export function runCodexExecTurn({
     let confirmationTimer = null;
     let child = null;
 
+    const clearBusinessTimers = () => {
+      if (wallTimer) {
+        clearTimeout(wallTimer);
+        wallTimer = null;
+      }
+      if (idleCheckInterval) {
+        clearInterval(idleCheckInterval);
+        idleCheckInterval = null;
+      }
+    };
+
     const clearTimers = () => {
-      if (postTurnTimer) clearTimeout(postTurnTimer);
-      if (wallTimer) clearTimeout(wallTimer);
-      if (idleCheckInterval) clearInterval(idleCheckInterval);
-      if (confirmationTimer) clearTimeout(confirmationTimer);
+      clearBusinessTimers();
+      if (postTurnTimer) {
+        clearTimeout(postTurnTimer);
+        postTurnTimer = null;
+      }
+      if (confirmationTimer) {
+        clearTimeout(confirmationTimer);
+        confirmationTimer = null;
+      }
     };
 
     const finish = (exitCode, signal, spawnErr = null) => {
@@ -157,12 +183,14 @@ export function runCodexExecTurn({
         timedOut,
         idleTimedOut,
         loopBroken,
+        reconnectLoopBroken,
         turnCompleted,
         sessionId: activeThreadId,
         activeThreadId,
         titleApplied: null,
         reconnectEvents,
         lastReconnectError,
+        oversizedLinesDropped,
         stderrTail,
       });
     };
@@ -181,12 +209,32 @@ export function runCodexExecTurn({
       }, 1500);
     };
 
+    const markProgress = () => {
+      lastProgressMs = Date.now();
+      consecutiveReconnects = 0;
+      idleWarned = false;
+    };
+
+    const armPostTurnReaper = () => {
+      clearBusinessTimers();
+      const graceSec = effective.postTurnGraceSeconds > 0 ? effective.postTurnGraceSeconds : 5;
+      if (!settled && !confirmationTimer && !postTurnTimer && graceSec > 0 && child?.pid) {
+        postTurnTimer = setTimeout(() => {
+          if (settled) return;
+          postTurnReaped = true;
+          onWarning?.(`post_turn_process_reaped_after_${graceSec}s`);
+          onProgress?.(`[watchdog] reaping lingering child tree pid=${child.pid}`);
+          stopChild();
+        }, graceSec * 1000);
+        postTurnTimer.unref();
+      }
+    };
+
     const handleEventLine = (line) => {
       onRawLine?.(line);
 
       if (!line.startsWith('{')) {
-        lastProgressMs = Date.now();
-        idleWarned = false;
+        markProgress();
         onProgress?.(`[raw] ${line.slice(0, 200)}`);
         return;
       }
@@ -205,21 +253,38 @@ export function runCodexExecTurn({
           line.slice(0, 300);
         if (/Reconnecting\.\.\.|responseStreamDisconnected|stream disconnected|idle timeout waiting for websocket/i.test(msg)) {
           reconnectEvents += 1;
+          consecutiveReconnects += 1;
           lastReconnectError = msg.slice(0, 240);
-          lastProgressMs = prevProgressMs;
+          onEventError?.(msg);
+          if (maxConsecutiveReconnects > 0 && consecutiveReconnects >= maxConsecutiveReconnects && !turnCompleted) {
+            reconnectLoopBroken = true;
+            onProgress?.(`[breaker] aborting after ${consecutiveReconnects} consecutive reconnect failures`);
+            stopChild();
+          }
+          return;
         }
         onEventError?.(msg);
         return;
       }
-      lastProgressMs = Date.now();
-      idleWarned = false;
+
       if (type === 'thread.started' && typeof obj.thread_id === 'string') {
+        markProgress();
         activeThreadId = obj.thread_id;
         onSessionId?.(activeThreadId);
         return;
       }
 
+      if (type === 'turn.started') {
+        markProgress();
+        return;
+      }
+
       if (type === 'turn.completed') {
+        markProgress();
+        if (!explicitFinalAnswer && unphasedCandidate) {
+          explicitFinalAnswer = unphasedCandidate;
+          onAgentMessage?.(unphasedCandidate);
+        }
         turnCompleted = true;
         if (obj.usage && typeof obj.usage === 'object') {
           onUsage?.({
@@ -235,35 +300,35 @@ export function runCodexExecTurn({
           });
         }
         onProgress?.('[turn.completed] ok');
-        if (!settled && !confirmationTimer && !postTurnTimer && effective.postTurnGraceSeconds > 0 && child?.pid) {
-          postTurnTimer = setTimeout(() => {
-            if (settled) return;
-            postTurnReaped = true;
-            onWarning?.(`post_turn_process_reaped_after_${effective.postTurnGraceSeconds}s`);
-            onProgress?.(`[watchdog] reaping lingering child tree pid=${child.pid}`);
-            stopChild();
-          }, effective.postTurnGraceSeconds * 1000);
-          postTurnTimer.unref();
-        }
+        armPostTurnReaper();
         return;
       }
 
-      if (type === 'turn.failed' || type === 'error') {
+      if (type === 'turn.failed') {
+        clearBusinessTimers();
         const msg =
           (typeof obj.error?.message === 'string' && obj.error.message) ||
           (typeof obj.message === 'string' && obj.message) ||
           line.slice(0, 300);
-        if (type === 'turn.failed') onTurnFailed?.(msg);
-        else onEventError?.(msg);
+        onTurnFailed?.(msg);
+        armPostTurnReaper();
         return;
       }
 
       if (type === 'item.started' || type === 'item.updated' || type === 'item.completed') {
+        markProgress();
         const item = obj.item || {};
         const itemType = String(item.type || 'item');
 
-        if (itemType === 'agent_message' && type === 'item.completed' && typeof item.text === 'string') {
-          onAgentMessage?.(item.text);
+        if ((itemType === 'agent_message' || itemType === 'agentMessage') && type === 'item.completed' && typeof item.text === 'string') {
+          if (item.phase === 'commentary') {
+            onProgress?.(`[commentary] ${item.text.slice(0, 140).replace(/\s+/g, ' ')}`);
+          } else if (item.phase === 'final_answer') {
+            explicitFinalAnswer = item.text;
+            onAgentMessage?.(item.text);
+          } else {
+            unphasedCandidate = item.text;
+          }
           return;
         }
 
@@ -301,14 +366,20 @@ export function runCodexExecTurn({
           return;
         }
 
-        if (/agent|collab|spawn/i.test(itemType)) {
+        if (isSubagentItemType(itemType)) {
           const detail = item.tool || item.name || item.action || item.status || item.agent_id || itemType;
           onSubagentEvent?.(itemType, String(detail));
         }
       }
     };
 
-    const stdoutSplitter = buildLineSplitter(handleEventLine);
+    const stdoutSplitter = buildLineSplitter(handleEventLine, undefined, {
+      onOversizedLine: (bytes) => {
+        oversizedLinesDropped += 1;
+        onWarning?.('oversized_event_line_dropped');
+        onProgress?.(`[warn] dropped oversized exec event line (${bytes} bytes)`);
+      },
+    });
 
     if (isUserCancelled?.()) {
       finish(null, null);
@@ -342,9 +413,22 @@ export function runCodexExecTurn({
     cancelSignal?.addEventListener('abort', stopChild, { once: true });
 
     child.stdout?.on('data', (chunk) => {
-      prevProgressMs = lastProgressMs;
-      lastProgressMs = Date.now();
-      idleWarned = false;
+      // Only refresh progress on raw partial bytes for non-JSON lines or large (>8KB) streaming JSON lines.
+      // Small JSON lines (e.g. reconnect error notifications split across chunks) wait for parsed handleEventLine.
+      const str = chunk.toString('utf8');
+      const lastNl = str.lastIndexOf('\n');
+      if (lastNl === -1) {
+        if (pendingLineHead.length < 16) pendingLineHead += str.slice(0, 16 - pendingLineHead.length);
+        pendingLineBytes += chunk.length;
+        const trimmedHead = pendingLineHead.trimStart();
+        if ((trimmedHead && !trimmedHead.startsWith('{')) || pendingLineBytes >= 8192) {
+          markProgress();
+        }
+      } else {
+        const tail = str.slice(lastNl + 1);
+        pendingLineHead = tail.slice(0, 16);
+        pendingLineBytes = Buffer.byteLength(tail, 'utf8');
+      }
       stdoutSplitter.push(chunk);
     });
 

@@ -17,17 +17,36 @@ const READ_ONLY_FORBIDDEN_FLAGS = new Set([
 const RATE_LIMIT_RE = /\b(?:http\s*)?429\b|\b(?:rate|usage)[_\s-]?limit(?:ed|s|[_-]exceeded)?\b|\b(?:rateLimitExceeded|usageLimitExceeded)\b/i;
 const AUTH_RE = /\b401\b|\b(?:unauthorized|invalid[_\s-]?api[_\s-]?key|auth(?:entication)?[_\s-]?(?:error|failed)|token[_\s-]?expired)\b/i;
 const QUOTA_RE = /\b(?:quota[_\s-]?(?:exceeded|exhausted)|insufficient[_\s-]?quota|billing|sessionBudgetExceeded|(?:apiKey|project|organization)SpendLimitExceeded)\b/i;
-const POLICY_REFUSAL_RE = /flagged for possible cybersecurity risk|apply for Daybreak access|cyber permissive safeguards|content_policy_violation|policy_violation|safety_refusal/i;
+const DAYBREAK_REFUSAL_RE = /flagged for possible cybersecurity risk|apply for Daybreak access|cyber permissive safeguards/i;
+const POLICY_CODE_RE = /(?<![A-Za-z0-9_])(?:content_policy_violation|policy_violation|safety_refusal)(?![A-Za-z0-9_])(?!\s*[=:]\s*0\b)/i;
 const ACTIVE_WRITER_RE = /already has an active writer/i;
 const NO_ROLLOUT_RE = /no rollout found for thread id/i;
 
-export function classifyCodexError(message) {
-  if (POLICY_REFUSAL_RE.test(message)) return 'policy_refusal';
-  if (ACTIVE_WRITER_RE.test(message)) return 'thread_active_writer';
-  if (NO_ROLLOUT_RE.test(message)) return 'missing_rollout';
-  if (AUTH_RE.test(message)) return 'auth_error';
-  if (QUOTA_RE.test(message)) return 'quota_exhausted';
-  if (RATE_LIMIT_RE.test(message)) return 'rate_limit';
+export function isSubagentItemType(itemType) {
+  const t = String(itemType || '');
+  if (!t || t === 'agentMessage' || t === 'agent_message') return false;
+  return (
+    t === 'collabAgentToolCall' ||
+    t === 'collab_agent_tool_call' ||
+    t === 'subAgentActivity' ||
+    t === 'sub_agent_activity' ||
+    /(?:subagent|collab|spawn)/i.test(t)
+  );
+}
+
+export function classifyCodexError(input) {
+  const candidates = Array.isArray(input) ? input : [input];
+  for (const raw of candidates) {
+    const message = String(raw || '');
+    if (!message) continue;
+    if (DAYBREAK_REFUSAL_RE.test(message)) return 'policy_refusal';
+    if (ACTIVE_WRITER_RE.test(message)) return 'thread_active_writer';
+    if (NO_ROLLOUT_RE.test(message)) return 'missing_rollout';
+    if (AUTH_RE.test(message)) return 'auth_error';
+    if (POLICY_CODE_RE.test(message)) return 'policy_refusal';
+    if (QUOTA_RE.test(message)) return 'quota_exhausted';
+    if (RATE_LIMIT_RE.test(message)) return 'rate_limit';
+  }
   return null;
 }
 

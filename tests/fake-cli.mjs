@@ -58,6 +58,8 @@ if (args[0] === 'app-server' && args.includes('--help')) {
         } else {
           send({ id: msg.id, result: {} });
         }
+      } else if (msg.method === 'thread/unsubscribe') {
+        send({ id: msg.id, result: {} });
       } else if (msg.method === 'turn/interrupt') {
         send({ id: msg.id, result: {} });
         send({
@@ -148,6 +150,12 @@ if (args[0] === 'app-server' && args.includes('--help')) {
   const emit = (event) => console.log(JSON.stringify(event));
   if (!options.noThread) emit({ type: 'thread.started', thread_id: options.thread || 'thread-a' });
   for (const event of options.events || []) emit(event);
+  if (Array.isArray(options.rawChunks)) {
+    for (const step of options.rawChunks) {
+      if (step && typeof step === 'object' && step.delayMs) await delay(step.delayMs);
+      if (step && typeof step === 'object' && typeof step.data === 'string') process.stdout.write(step.data);
+    }
+  }
   if (options.stderr) console.error(options.stderr);
   for (const f of options.remove || []) fs.unlinkSync(f);
   for (const [file, value] of Object.entries(options.files || {})) {

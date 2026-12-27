@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -20,6 +21,7 @@ export const DEFAULT_USER_CONFIG = {
   idleTimeoutSeconds: 0,
   maxBriefChars: 6000,
   maxRepeatFail: 4,
+  maxConsecutiveReconnects: 8,
   postTurnGraceSeconds: 20,
   useNoDaemonOnWindows: 'auto', // auto | true | false
   modeDefaults: {
@@ -251,6 +253,51 @@ export function isProcessAlive(pid) {
   return probeProcessStatus(pid) !== 'dead';
 }
 
+function normalizeProcName(name) {
+  return String(name || '').trim().toLowerCase().replace(/\.exe$/, '');
+}
+
+export function probeProcessIdentity(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return { exists: false };
+  try {
+    if (process.platform === 'linux') {
+      const comm = fs.readFileSync(`/proc/${pid}/comm`, 'utf8').trim();
+      const st = fs.statSync(`/proc/${pid}`);
+      return { exists: true, name: comm, startMs: Math.round(st.ctimeMs) };
+    }
+    if (process.platform === 'win32') {
+      const psCmd = `$p = Get-Process -Id ${pid} -ErrorAction SilentlyContinue; if (-not $p) { 'NOT_FOUND' } else { $st = $null; try { $st = [int64]([DateTimeOffset]$p.StartTime.ToUniversalTime()).ToUnixTimeMilliseconds() } catch {}; [pscustomobject]@{ name = $p.ProcessName; startMs = $st } | ConvertTo-Json -Compress }`;
+      const out = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psCmd], {
+        windowsHide: true,
+        timeout: 3000,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }).trim();
+      if (!out || out === 'NOT_FOUND') return { exists: false };
+      const parsed = JSON.parse(out);
+      return {
+        exists: true,
+        name: typeof parsed.name === 'string' ? parsed.name : '',
+        startMs: Number.isFinite(parsed.startMs) ? parsed.startMs : null,
+      };
+    }
+    const out = execFileSync('ps', ['-p', String(pid), '-o', 'comm=,lstart='], {
+      windowsHide: true,
+      timeout: 3000,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    if (!out) return { exists: false };
+    const m = out.match(/^(\S+)\s+(.+)$/);
+    if (!m) return { exists: true, name: path.basename(out), startMs: null };
+    const startMs = Date.parse(m[2]);
+    return { exists: true, name: path.basename(m[1]), startMs: Number.isFinite(startMs) ? startMs : null };
+  } catch (err) {
+    if (err?.code === 'ENOENT' && process.platform === 'linux') return { exists: false };
+    return null;
+  }
+}
+
 function inspectLockStale(lockPath, staleMs) {
   const stat = fs.statSync(lockPath);
   let existing;
@@ -261,7 +308,8 @@ function inspectLockStale(lockPath, staleMs) {
   }
   const hasOwner = Number.isInteger(existing?.pid) && existing.pid > 0;
   const holder = hasOwner ? `pid=${existing.pid} (${existing.label || 'busy'})` : 'unknown holder';
-  const ageMs = Date.now() - (Number.isFinite(existing?.createdMs) ? existing.createdMs : stat.mtimeMs);
+  const createdMs = Number.isFinite(existing?.createdMs) ? existing.createdMs : stat.mtimeMs;
+  const ageMs = Date.now() - createdMs;
   let stale = false;
   if (!hasOwner) {
     stale = Date.now() - stat.mtimeMs >= Math.max(1000, Math.min(staleMs, 2000));
@@ -269,13 +317,51 @@ function inspectLockStale(lockPath, staleMs) {
     const status = probeProcessStatus(existing.pid);
     if (status === 'dead') {
       stale = true;
-    } else if (existing.pid !== process.pid) {
-      // Honor explicit long staleMs caps (e.g., 6h write locks) and Windows recycled privileged PIDs (EPERM).
-      if (staleMs >= 60_000 && ageMs >= staleMs) stale = true;
-      else if (process.platform === 'win32' && status === 'eperm' && ageMs >= Math.max(staleMs, 60_000)) stale = true;
+    } else if (existing.pid !== process.pid && ageMs >= Math.max(staleMs, 1000)) {
+      // Never steal a lock from a verified live holder purely due to lock age.
+      // Only recover when OS process identity proves the original holder exited or the PID was recycled.
+      const identity = probeProcessIdentity(existing.pid);
+      if (identity?.exists === false) {
+        stale = true;
+      } else if (identity?.exists === true) {
+        const expectedName = normalizeProcName(existing.processName);
+        const actualName = normalizeProcName(identity.name);
+        if (expectedName && actualName && expectedName !== actualName) {
+          stale = true;
+        } else if (Number.isFinite(identity.startMs) && identity.startMs > createdMs + 10_000) {
+          stale = true;
+        } else if (
+          Number.isFinite(identity.startMs) &&
+          Number.isFinite(existing.processStartMs) &&
+          Math.abs(identity.startMs - existing.processStartMs) > 60_000
+        ) {
+          stale = true;
+        }
+      }
     }
   }
-  return { stat, holder, stale };
+  return { stat, holder, stale, existing };
+}
+
+export function inspectLockOwner(lockPath, staleMs = 60_000) {
+  try {
+    const info = inspectLockStale(lockPath, staleMs);
+    const pid = Number.isInteger(info.existing?.pid) && info.existing.pid > 0 ? info.existing.pid : null;
+    const alive = !info.stale && pid !== null && isProcessAlive(pid);
+    return {
+      exists: true,
+      alive,
+      stale: info.stale,
+      pid,
+      label: typeof info.existing?.label === 'string' ? info.existing.label : null,
+      token: typeof info.existing?.token === 'string' ? info.existing.token : null,
+    };
+  } catch (err) {
+    if (err?.code === 'ENOENT') {
+      return { exists: false, alive: false, stale: false, pid: null, label: null, token: null };
+    }
+    return { exists: true, alive: false, stale: false, pid: null, label: null, token: null };
+  }
 }
 
 /**
@@ -285,13 +371,15 @@ export function acquireFileLock(lockPath, { waitMs = 10_000, staleMs = 60_000, l
   ensureDir(path.dirname(lockPath));
   const deadline = Date.now() + waitMs;
   const token = `${process.pid}-${crypto.randomUUID()}`;
+  const nowMs = Date.now();
   const payload = JSON.stringify({
     pid: process.pid,
     processName: path.basename(process.execPath),
+    processStartMs: Math.round(nowMs - process.uptime() * 1000),
     token,
     label,
-    createdAt: new Date().toISOString(),
-    createdMs: Date.now(),
+    createdAt: new Date(nowMs).toISOString(),
+    createdMs: nowMs,
   });
   const recoverPath = `${lockPath}.recover`;
   const makeHandle = () => ({

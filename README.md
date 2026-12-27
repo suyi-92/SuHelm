@@ -50,7 +50,7 @@ node ~/.gemini/config/skills/SuHelm/scripts/watch.mjs --bell
 
 ## 几个关键机制
 
-- 后台执行结束时通过 Antigravity 原生任务回调返回精简 JSON，完整推理过程、事件流和 `turn.patch` 落在 `~/.suhelm/jobs/`，不会撑爆主对话上下文。
+- 后台执行结束时通过 Antigravity 原生任务回调返回硬上限 ≤32 KB 的精简 JSON；事件流（默认过滤高频流式 delta，传 `--verbose-events` 可保留全量）、非空推理记录和 `turn.patch` 落在 `~/.suhelm/jobs/`，不会撑爆主对话上下文。
 - 改动检查基于原生 Git（同时比对工作区和暂存区，包括 `MM → MM` 这类同状态暂存修改，并支持分批 pathspec 规避 Windows 命令行长度限制），不依赖模型口头汇报；`dev` 模式下的 `--verify-cmd` 会在宿主机重新执行一遍（支持 `--verify-shell auto|pwsh|powershell|cmd|sh` 自动适配 Windows `call` / `&&` 与编码清洗），并拆分 `execution_ok` / `verify_ok` / `scope_ok` / `deliverable_ok` 四态门禁。
 - 只读模式（`audit` / `plan-review` / `review` / `research`，以及 `dev --sandbox read-only`）在线程启动时校验服务端实际返回的 `effective_sandbox` 防止静默提权，并在结束后区分 Worker 自身写入与并发外部工作区漂移；同一会话从只读切回写模式时会自动恢复之前的写权限。
 - 默认走官方 `codex app-server` 协议，非匿名会话会写入桌面端可见来源并自动生成短标题；如果更习惯轻量 CLI，可以用 `--backend exec` 或在配置里切默认驱动。

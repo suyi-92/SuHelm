@@ -120,18 +120,22 @@ export function probeBinaryOutput(binPath, args, timeoutMs = 5000) {
   });
 }
 
-export function buildLineSplitter(onLine, maxLineBytes = MAX_LINE_BYTES) {
+export function buildLineSplitter(onLine, maxLineBytes = MAX_LINE_BYTES, { onOversizedLine } = {}) {
   let chunks = [];
   let len = 0;
   let skipping = false;
+  let skippedBytes = 0;
   const emit = () => {
-    if (!skipping && len > 0) {
+    if (skipping) {
+      onOversizedLine?.(skippedBytes);
+    } else if (len > 0) {
       const line = Buffer.concat(chunks, len).toString('utf8').replace(/\r$/, '');
       if (line.trim()) onLine(line);
     }
     chunks = [];
     len = 0;
     skipping = false;
+    skippedBytes = 0;
   };
   return {
     push(buf) {
@@ -139,16 +143,19 @@ export function buildLineSplitter(onLine, maxLineBytes = MAX_LINE_BYTES) {
       while (start < buf.length) {
         const nl = buf.indexOf(10, start);
         const end = nl === -1 ? buf.length : nl;
+        const piece = buf.subarray(start, end);
         if (!skipping) {
-          const piece = buf.subarray(start, end);
           if (len + piece.length > maxLineBytes) {
             skipping = true;
+            skippedBytes = len + piece.length;
             chunks = [];
             len = 0;
           } else {
             chunks.push(piece);
             len += piece.length;
           }
+        } else {
+          skippedBytes += piece.length;
         }
         if (nl === -1) break;
         emit();
@@ -233,11 +240,20 @@ export function findPwshExecutable() {
 
 export function decodeProcessOutput(buf) {
   if (!buf || !buf.length) return '';
-  // Detect UTF-16LE (common from wsl.exe and Windows system utilities): BOM or high odd-index NUL density.
+  // Explicit BOM detection first.
   if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) {
     return buf.subarray(2).toString('utf16le').replace(/\0/g, '');
   }
-  if (buf.length >= 6) {
+  if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) {
+    const swapped = Buffer.from(buf.subarray(2));
+    if (swapped.length >= 2) swapped.swap16();
+    return swapped.toString('utf16le').replace(/\0/g, '');
+  }
+  if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
+    return buf.subarray(3).toString('utf8').replace(/\0/g, '');
+  }
+  // BOM-less UTF-16LE heuristic (common from wsl.exe): require even byte length and strong odd-NUL density.
+  if (buf.length >= 6 && buf.length % 2 === 0) {
     let oddNuls = 0;
     let evenNuls = 0;
     const sampleLen = Math.min(buf.length, 512);
@@ -247,9 +263,9 @@ export function decodeProcessOutput(buf) {
         else evenNuls++;
       }
     }
-    if (oddNuls >= 3 && oddNuls > evenNuls * 3 && oddNuls * 4 >= sampleLen) {
-      const evenLen = buf.length - (buf.length & 1);
-      return buf.subarray(0, evenLen).toString('utf16le').replace(/\0/g, '');
+    if (oddNuls >= 3 && oddNuls > evenNuls * 4 && oddNuls * 4 >= sampleLen) {
+      const decoded = buf.toString('utf16le').replace(/\0/g, '');
+      if (!decoded.includes('\uFFFD')) return decoded;
     }
   }
   try {
@@ -266,6 +282,37 @@ export function decodeProcessOutput(buf) {
   }
 }
 
+function stripQuotedSegments(command) {
+  let out = '';
+  let quote = null;
+  const str = String(command || '');
+  for (let i = 0; i < str.length; i++) {
+    const ch = str[i];
+    if (quote) {
+      if (quote === "'" && ch === "'" && str[i + 1] === "'") {
+        i++;
+        continue;
+      }
+      if (quote === '"' && (ch === '`' || ch === '\\') && i + 1 < str.length) {
+        i++;
+        continue;
+      }
+      if (ch === quote) {
+        quote = null;
+        out += ch;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      out += ch;
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
 export function selectVerifyShell(command, requestedShell = 'auto') {
   const pref = String(requestedShell || 'auto').trim().toLowerCase();
   const isWin = process.platform === 'win32';
@@ -280,25 +327,26 @@ export function selectVerifyShell(command, requestedShell = 'auto') {
   if (pref !== 'auto') {
     throw new Error(`Unsupported --verify-shell "${pref}" on win32. Allowed: auto, pwsh, powershell, cmd`);
   }
-  const trimmed = String(command || '').trim();
-  if (/^call\s+/i.test(trimmed) || /(?:^|[;&|]\s*)call\s+/i.test(trimmed)) {
+  const unquoted = stripQuotedSegments(command).trim();
+  if (/^call\s+/i.test(unquoted) || /(?:^|[;&|]\s*)call\s+/i.test(unquoted)) {
     return { shell: 'cmd', program: process.env.ComSpec || 'cmd.exe' };
   }
-  if (/(?:&&|\|\|)/.test(trimmed)) {
+  if (/(?:&&|\|\|)/.test(unquoted)) {
     const pwsh = findPwshExecutable();
-    const looksPowerShell = /\$env:|\b(?:Write-Output|Set-Content|Get-Content|Get-ChildItem|New-Item|Test-Path|Select-Object|Select-String|Start-Sleep|Join-Path|Out-Null)\b|\[Console\]|-LiteralPath\b/i.test(trimmed);
+    const looksPowerShell = /\$env:|\b(?:Write-Output|Write-Host|Set-Content|Get-Content|Get-ChildItem|New-Item|Test-Path|Select-Object|Select-String|Start-Sleep|Join-Path|Out-Null)\b|\[Console\]|-LiteralPath\b/i.test(unquoted);
     if (pwsh) return { shell: 'pwsh', program: pwsh };
     if (!looksPowerShell) return { shell: 'cmd', program: process.env.ComSpec || 'cmd.exe' };
   }
   return { shell: 'powershell', program: 'powershell.exe' };
 }
 
-function classifyVerifyFailure(shell, exitCode, timedOut, outputText) {
+export function classifyVerifyFailure(shell, exitCode, timedOut, outputText, stderrText = '') {
   if (timedOut) return 'timeout';
   if (exitCode === 0) return null;
+  const diag = String(stderrText || outputText || '');
   if (
     (shell === 'powershell' || shell === 'pwsh') &&
-    /(?:ParserError|InvalidEndOfLine|TerminatorExpectedAtEndOfString|MissingEndCurlyBrace|UnexpectedToken|CommandNotFoundException.*\(call:String\))/i.test(outputText)
+    /(?:FullyQualifiedErrorId\s*:\s*(?:InvalidEndOfLine|TerminatorExpectedAtEndOfString|MissingEndCurlyBrace|UnexpectedToken|MissingExpressionAfterToken)|^\s*ParserError\s*:|\bInvalidEndOfLine\b|\bTerminatorExpectedAtEndOfString\b|\bMissingEndCurlyBrace\b|\bUnexpectedToken\b|\(call:String\)\s*\[\],\s*CommandNotFoundException|The token '&&' is not a valid statement separator|标记“&&”不是此版本中的有效语句分隔符)/im.test(diag)
   ) {
     return 'shell_syntax_error';
   }
@@ -338,7 +386,8 @@ export function runHostVerifyCommand(command, cwd, timeoutMs = 600_000, extraEnv
       stdio: ['ignore', 'pipe', 'pipe'],
     };
     if (selected.shell === 'cmd') {
-      spawnArgs = ['/d', '/s', '/c', `chcp 65001 >nul 2>&1 & ${command}`];
+      spawnArgs = ['/d', '/s', '/c', `"chcp 65001 >nul 2>&1 & ${command}"`];
+      spawnOpts.windowsVerbatimArguments = true;
     } else if (selected.shell === 'pwsh' || selected.shell === 'powershell') {
       spawnArgs = ['-NoProfile', '-NonInteractive', '-Command', utf8 + command];
     } else {
@@ -435,6 +484,7 @@ export function runHostVerifyCommand(command, cwd, timeoutMs = 600_000, extraEnv
     });
 
     child.on('close', (code) => {
+      const stderrDecoded = decodeProcessOutput(Buffer.concat(stderrChunks)).trimEnd();
       const merged = mergeOutput();
       const outputTail = merged.length > 4000 ? `...(truncated)\n${merged.slice(-4000)}` : merged;
       const passed = !timedOut && !signal?.aborted && code === 0;
@@ -444,7 +494,7 @@ export function runHostVerifyCommand(command, cwd, timeoutMs = 600_000, extraEnv
         passed,
         exitCode: code,
         timedOut,
-        failureKind: passed ? null : classifyVerifyFailure(selected.shell, code, timedOut, merged),
+        failureKind: passed ? null : classifyVerifyFailure(selected.shell, code, timedOut, merged, stderrDecoded),
         durationMs: Date.now() - started,
         outputTail,
       });

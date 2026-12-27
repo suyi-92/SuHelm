@@ -62,10 +62,10 @@ node "$HOME\.gemini\config\skills\SuHelm\scripts\suhelm.mjs" doctor
 - **二进制选择**：`--codex-source auto|desktop|cli`（默认 `auto` 自动选最新版本号）或 `--codex-bin <path>`；
 - **模型选择**：`--model <model|inherit>`；
 - **推理强度**：`--effort <minimal|low|medium|high|xhigh|ultra|persistent|max|inherit>`；
-- **权限与只读后置守卫**：`dev` 支持 `--sandbox inherit|read-only|workspace-write|danger-full-access`，摘要会同时透出 `requested_sandbox` 与协议实际生效的 `effective_sandbox`（若 `inherit` 实际落入完全访问会发出 `effective_sandbox_danger_full_access` 告警）。其余只读模式强锁定 `read-only`（且若服务端返回非只读权限会在 `turn/start` 前拦截）；只读后置守卫区分 Worker 自身/当前目录写入与同仓兄弟目录/并发写锁导致的外部漂移（`external_sibling_workspace_drift` / `concurrent_workspace_drift_during_readonly`）；
+- **权限与只读后置守卫**：`dev` 支持 `--sandbox inherit|read-only|workspace-write|danger-full-access`，摘要同时透出 `requested_sandbox`、`effective_sandbox` 与来源 `effective_sandbox_source`（`protocol`/`config_inferred`/`cli_flag`/`requested_fallback`/`unknown`；若 `inherit` 实际落入完全访问会发出 `effective_sandbox_danger_full_access` 告警）。其余只读模式强锁定 `read-only`（服务端返回非只读权限会在 `turn/start` 前拦截，省略确认则告警 `read_only_sandbox_unconfirmed`）；只读后置守卫仅在只读权限确认或存在真实存活并发写锁时，才将无编辑事件的外部变动标为漂移（`external_sibling_workspace_drift` / `concurrent_workspace_drift_during_readonly`），并置 `baseline_stale: true` 阻断 `deliverable_ok`；
 - **仓外产物白名单与严格范围门禁**：`--allow-outside-dir <dir>`（可重复，如会话 `scratch/` 目录）可将合法仓外写路径记入 `allowed_outside_edits` 而非越界报错；`--strict-scope` 在 `scope_ok === false` 时直接令任务返回 `ok: false`（exit 1）；
-- **宿主复验多 Shell 与预算**：`--verify-shell auto|pwsh|powershell|cmd|sh`（Windows 下 `auto` 自动识别 `call` 批处理命令转 `cmd`、识别 `&&`/`||` 优先走 `pwsh` 或 `cmd`，内置 UTF-16LE/GB18030 解码与 NUL 清洗，并区分 `shell_syntax_error` 与 `test_failed`）；`--verify-timeout <sec>`（默认继承 `--timeout`，设为 `0` 不限时）；
-- **日志体积与清理**：默认过滤 `events.jsonl` 中的高频流式 delta（如需全量可传 `--verbose-events`），`reasoning.md` 仅在非空时懒创建；`gc` 支持 `--max-mb <N>`、`--prune-sessions`、`--dry-run` 并自动收口死 PID 的孤儿 `running` 任务；`sessions --prune [--days 14]` 可清理过期或失效绑定；
+- **宿主复验多 Shell 与预算**：`--verify-shell auto|pwsh|powershell|cmd|sh`（Windows 下 `auto` 引号感知识别未加引号的 `call` 转 `cmd`、识别 `&&`/`||` 优先走 `pwsh` 或 `cmd`，`cmd` 启用 `windowsVerbatimArguments` 保护含空格路径，内置 UTF-16LE/GB18030 解码与 NUL 清洗，并区分 `shell_syntax_error` 与 `test_failed`）；`--verify-timeout <sec>`（默认继承 `--timeout`，设为 `0` 不限时）；
+- **日志体积与清理**：默认过滤 `events.jsonl` 中的高频流式 delta（如需全量可传 `--verbose-events`，超限丢弃计数写入 `events_log_stats`），`reasoning.md` 仅在非空时懒创建；`gc` 严格校验 `sessions.json`（损坏 fail-closed），支持 `--max-mb <N>`（含对受保护旧任务保摘要裁除大 `events.jsonl`/`.codex-cache`）、`--prune-sessions`（同步压缩历史脏文件列表）、`--dry-run`（与真实执行共享计划）并收口死 PID 孤儿任务；`sessions --prune [--cwd] [--provider] [--slot] [--days 14]` 支持作用域过滤并跳过存活槽位；
 - **`max` 推理强度长综合防断连提示**：单轮上下文接近上限且使用 `max` 强度一次要求输出超长多段报告时，单步静默思考超过 300 秒可能触发底层 Responses WebSocket 空闲断连；建议将大型复盘/调研拆分为“先核验数据、再精炼输出”的短回合，并按需设置 `--idle-timeout`。
 - **多对话隔离槽位**：同一仓库同时在多个主控对话中工作时，建议按任务或对话 ID 显式传 `--slot <name>`；会话键按 `(repo_root, provider, slot)` 隔离，禁止同时混用 `--ephemeral` 与 `--session`；
 - **预演检查**：`--dry-run`（仅只读探测版本与解析驱动/参数/Prompt 并输出 JSON，不创建目录/锁/工作树也不发起任务执行）。
@@ -102,8 +102,8 @@ node "$HOME\.gemini\config\skills\SuHelm\scripts\suhelm.mjs" run `
 
 ### Step 3：收到自动回调后核验与分诊
 检查终态 JSON 中的关键字段：
-1. **`circuit_breaker` / `retry_recommended`**：若 `retry_recommended === false` 或 `circuit_breaker` 非空（如 `policy_refusal` / `thread_active_writer` / `missing_rollout` / `rate_limit` / `quota_exhausted` / `auth_error` / `max_consecutive_failures` / `unconfirmed_process_termination` / `max_delegation_depth`），**立即停止自动续派**，优先核查 `error_detail` 与 `failed_turn_left_workspace_changes`（若失败前 Worker 已改动工作区），再如实向用户汇报阻塞原因与 `takeover_command`。
-2. **核查四态门禁与范围审计**：`ok`、`execution_ok`、`verify_ok`、`scope_ok`、`deliverable_ok` 已拆分；终验放行**必须确认 `deliverable_ok === true`**（同时满足执行、宿主验证、范围合规及 Git 审计完整），并核查 `worker.effective_sandbox`、`staged_changed_files`、`unexpected_changed_files`、`outside_repo_edits` 和 `host_verify_changed_files`。
+1. **`circuit_breaker` / `retry_recommended`**：若 `retry_recommended === false` 或 `circuit_breaker` 非空（如 `policy_refusal` / `thread_active_writer` / `missing_rollout` / `reconnect_loop` / `rate_limit` / `quota_exhausted` / `auth_error` / `max_consecutive_failures` / `unconfirmed_process_termination` / `max_delegation_depth`），**立即停止自动续派**，优先核查 `error_detail` 与 `failed_turn_left_workspace_changes`（若失败前 Worker 或宿主验证已改动工作区），再如实向用户汇报阻塞原因与 `takeover_command`。
+2. **核查四态门禁与范围审计**：`ok`、`execution_ok`、`verify_ok`、`scope_ok`、`deliverable_ok` 已拆分；终验放行**必须确认 `deliverable_ok === true`**（同时满足执行成功、已声明的宿主验证未跳过且通过、范围合规、`baseline_stale === false` 及 `git_audit.status === 'clean'`；非 Git 目录为 `unsupported` 且 `deliverable_ok: false` 需人工复核），并核查 `worker.effective_sandbox` / `effective_sandbox_source`、`staged_changed_files`、`unexpected_changed_files`、`outside_repo_edits` 和 `host_verify_changed_files`。
 3. **`host_verify`**：以宿主机独立重跑结果为准；若失败，带着确切失败输出续跑同一 `--slot`（默认自动 `resume` 复用缓存）。
 4. **`last_message_truncated`**：若为 `true` 且确需查看被截断部分，调用：
    `node .../suhelm.mjs inspect <job_id> --section last_message --offset <next_offset>`

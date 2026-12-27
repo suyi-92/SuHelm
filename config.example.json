@@ -11,6 +11,7 @@
   "idleTimeoutSeconds": 0,
   "maxBriefChars": 6000,
   "maxRepeatFail": 4,
+  "maxConsecutiveReconnects": 8,
   "postTurnGraceSeconds": 20,
   "useNoDaemonOnWindows": "auto",
   "modeDefaults": {

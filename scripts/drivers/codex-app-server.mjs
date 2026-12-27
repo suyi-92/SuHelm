@@ -4,6 +4,7 @@ import {
   classifyCodexError,
   formatTakeoverCommand,
   formatWindowsSandboxHint,
+  isSubagentItemType,
   probeCodexCapabilities,
   readCodexDefaults,
   selectCodexBinary,
@@ -22,12 +23,24 @@ export function buildAppServerArgs({ enables = [], disables = [], extraArgs = []
 
 export function normalizeReportedSandbox(raw) {
   if (!raw) return null;
-  const val = typeof raw === 'string' ? raw : raw.type;
+  let val = null;
+  if (typeof raw === 'string') val = raw;
+  else if (typeof raw === 'object') {
+    val =
+      (typeof raw.type === 'string' && raw.type) ||
+      (typeof raw.mode === 'string' && raw.mode) ||
+      (typeof raw.policy === 'string' && raw.policy) ||
+      (typeof raw.policy?.type === 'string' && raw.policy.type) ||
+      (typeof raw.policy?.mode === 'string' && raw.policy.mode) ||
+      (typeof raw.sandbox === 'string' && raw.sandbox) ||
+      (typeof raw.sandbox?.type === 'string' && raw.sandbox.type) ||
+      null;
+  }
   if (!val || typeof val !== 'string') return null;
   const k = val.trim().toLowerCase();
-  if (k === 'readonly' || k === 'read-only') return 'read-only';
-  if (k === 'workspacewrite' || k === 'workspace-write') return 'workspace-write';
-  if (k === 'dangerfullaccess' || k === 'danger-full-access') return 'danger-full-access';
+  if (k === 'readonly' || k === 'read-only' || k === 'read_only') return 'read-only';
+  if (k === 'workspacewrite' || k === 'workspace-write' || k === 'workspace_write') return 'workspace-write';
+  if (k === 'dangerfullaccess' || k === 'danger-full-access' || k === 'danger_full_access') return 'danger-full-access';
   return val.trim();
 }
 
@@ -105,14 +118,6 @@ export function buildAppServerRequests({
   };
 
   return { threadMethod, threadParams, title, turnParamsBase };
-}
-
-function isSubagentItemType(itemType) {
-  return (
-    itemType === 'collabAgentToolCall' ||
-    itemType === 'subAgentActivity' ||
-    (itemType !== 'agentMessage' && itemType !== 'agent_message' && /(?:subagent|collab|spawn)/i.test(itemType))
-  );
 }
 
 function extractReasoningText(item) {
@@ -206,22 +211,33 @@ export function runAppServerTurn({
     let timedOut = false;
     let idleTimedOut = false;
     let loopBroken = false;
+    let reconnectLoopBroken = false;
     let turnCompleted = false;
+    let turnFinalized = false;
     let activeThreadId = requests.threadParams?.threadId || null;
     let activeTurnId = null;
     let titleApplied = null;
     let effectiveSandbox = null;
     let threadEphemeral = null;
-    let threadPath = null;
-    let finalAnswerReceived = false;
-    let fallbackCommentary = '';
+    let threadPath = undefined;
+    let explicitFinalAnswer = '';
+    let unphasedCandidate = '';
+    let commentaryBuffer = '';
     const messageDeltas = new Map();
+    const seenFileChanges = new Set();
     let lastProgressMs = Date.now();
     let reconnectEvents = 0;
+    let consecutiveReconnects = 0;
     let lastReconnectError = null;
     let lastUsageSig = '';
+    let lastDiffSig = '';
+    let oversizedLinesDropped = 0;
     let idleWarned = false;
     let stderrTail = '';
+    let unsubscribeSent = false;
+    const maxConsecutiveReconnects = Number.isFinite(effective.maxConsecutiveReconnects)
+      ? effective.maxConsecutiveReconnects
+      : 8;
 
     let postTurnTimer = null;
     let wallTimer = null;
@@ -233,12 +249,31 @@ export function runAppServerTurn({
     let nextRpcId = 1;
     const pendingRpc = new Map();
 
+    const clearBusinessTimers = () => {
+      if (wallTimer) {
+        clearTimeout(wallTimer);
+        wallTimer = null;
+      }
+      if (idleCheckInterval) {
+        clearInterval(idleCheckInterval);
+        idleCheckInterval = null;
+      }
+    };
+
     const clearTimers = () => {
-      if (postTurnTimer) clearTimeout(postTurnTimer);
-      if (wallTimer) clearTimeout(wallTimer);
-      if (idleCheckInterval) clearInterval(idleCheckInterval);
-      if (confirmationTimer) clearTimeout(confirmationTimer);
-      if (interruptTimer) clearTimeout(interruptTimer);
+      clearBusinessTimers();
+      if (postTurnTimer) {
+        clearTimeout(postTurnTimer);
+        postTurnTimer = null;
+      }
+      if (confirmationTimer) {
+        clearTimeout(confirmationTimer);
+        confirmationTimer = null;
+      }
+      if (interruptTimer) {
+        clearTimeout(interruptTimer);
+        interruptTimer = null;
+      }
       for (const p of pendingRpc.values()) {
         if (p.timer) clearTimeout(p.timer);
       }
@@ -272,6 +307,7 @@ export function runAppServerTurn({
         timedOut,
         idleTimedOut,
         loopBroken,
+        reconnectLoopBroken,
         turnCompleted,
         sessionId: activeThreadId,
         activeThreadId,
@@ -281,6 +317,7 @@ export function runAppServerTurn({
         threadPath,
         reconnectEvents,
         lastReconnectError,
+        oversizedLinesDropped,
         stderrTail,
       });
     };
@@ -327,24 +364,35 @@ export function runAppServerTurn({
     const onAbort = () => interruptAndStop();
 
     const scheduleGracefulShutdown = () => {
-      try {
-        child?.stdin?.end();
-      } catch {
-        // Ignore EOF close race.
-      }
-      if (settled || confirmationTimer || postTurnTimer) return;
-      const graceSec = effective.postTurnGraceSeconds > 0
-        ? effective.postTurnGraceSeconds
-        : (turnCompleted ? 0 : 5);
-      if (graceSec > 0 && child?.pid) {
-        postTurnTimer = setTimeout(() => {
-          if (settled) return;
-          postTurnReaped = true;
-          onWarning?.(`post_turn_process_reaped_after_${graceSec}s`);
-          onProgress?.(`[watchdog] reaping lingering app-server tree pid=${child.pid}`);
-          stopChild();
-        }, graceSec * 1000);
-        postTurnTimer.unref();
+      turnFinalized = true;
+      clearBusinessTimers();
+      const closeStdinAndArmReaper = () => {
+        try {
+          child?.stdin?.end();
+        } catch {
+          // Ignore EOF close race.
+        }
+        if (settled || confirmationTimer || postTurnTimer) return;
+        const graceSec = effective.postTurnGraceSeconds > 0 ? effective.postTurnGraceSeconds : 5;
+        if (graceSec > 0 && child?.pid) {
+          postTurnTimer = setTimeout(() => {
+            if (settled) return;
+            postTurnReaped = true;
+            onWarning?.(`post_turn_process_reaped_after_${graceSec}s`);
+            onProgress?.(`[watchdog] reaping lingering app-server tree pid=${child.pid}`);
+            stopChild();
+          }, graceSec * 1000);
+          postTurnTimer.unref();
+        }
+      };
+
+      if (activeThreadId && !unsubscribeSent && child?.stdin && !child.stdin.destroyed && child.stdin.writable) {
+        unsubscribeSent = true;
+        callRpc('thread/unsubscribe', { threadId: activeThreadId }, 200)
+          .catch(() => {})
+          .finally(closeStdinAndArmReaper);
+      } else {
+        closeStdinAndArmReaper();
       }
     };
 
@@ -390,12 +438,31 @@ export function runAppServerTurn({
 
     const markProgress = () => {
       lastProgressMs = Date.now();
+      consecutiveReconnects = 0;
       idleWarned = false;
+    };
+
+    const emitFileChanges = (item, paramsThreadId) => {
+      if (!item || item.status === 'failed' || item.status === 'declined') return;
+      const changes = Array.isArray(item.changes) ? item.changes : [];
+      const paths = changes
+        .map((ch) => ch?.path || ch?.file_path || ch?.file)
+        .filter((p) => typeof p === 'string' && p.trim())
+        .map((p) => p.trim());
+      if (!paths.length) return;
+      if (paramsThreadId && activeThreadId && paramsThreadId !== activeThreadId) {
+        onWarning?.('subagent_file_change_detected');
+      }
+      const unseen = paths.filter((p) => !seenFileChanges.has(p));
+      for (const p of unseen) seenFileChanges.add(p);
+      if (unseen.length) onFileChange?.(unseen);
     };
 
     const handleNotification = (msg) => {
       const method = String(msg.method || '');
       const params = msg.params || {};
+      const isForeignThread = Boolean(params.threadId && activeThreadId && params.threadId !== activeThreadId);
+      const isForeignTurn = Boolean(params.turnId && activeTurnId && params.turnId !== activeTurnId);
 
       if (method === 'thread/started') {
         markProgress();
@@ -408,6 +475,7 @@ export function runAppServerTurn({
       }
 
       if (method === 'thread/tokenUsage/updated') {
+        if (isForeignThread) return;
         const normalized = normalizeTokenUsage(params.tokenUsage);
         if (normalized) {
           const sig = `${normalized.input_tokens}:${normalized.output_tokens}`;
@@ -421,68 +489,92 @@ export function runAppServerTurn({
       }
 
       if (method === 'item/agentMessage/delta') {
-        markProgress();
-        if (typeof params.itemId === 'string' && typeof params.delta === 'string') {
-          messageDeltas.set(params.itemId, (messageDeltas.get(params.itemId) || '') + params.delta);
+        if (isForeignThread || isForeignTurn) return;
+        if (typeof params.delta === 'string' && params.delta.length > 0) {
+          markProgress();
+          if (typeof params.itemId === 'string') {
+            messageDeltas.set(params.itemId, (messageDeltas.get(params.itemId) || '') + params.delta);
+          }
         }
         return;
       }
 
-      if (
-        method === 'turn/started' ||
-        method === 'turn/diff/updated' ||
-        method === 'item/commandExecution/outputDelta' ||
-        method.startsWith('item/reasoning/')
-      ) {
-        markProgress();
+      if (method === 'turn/diff/updated') {
+        if (isForeignThread || isForeignTurn) return;
+        const sig = typeof params.diff === 'string' ? `${params.diff.length}:${params.diff.slice(0, 64)}:${params.diff.slice(-64)}` : JSON.stringify(params).slice(0, 128);
+        if (sig !== lastDiffSig) {
+          lastDiffSig = sig;
+          markProgress();
+        }
+        return;
+      }
+
+      if (method === 'turn/started') {
+        if (!isForeignThread) markProgress();
+        return;
+      }
+
+      if (method === 'item/commandExecution/outputDelta') {
+        if (typeof params.delta === 'string' && params.delta.length > 0) markProgress();
+        return;
+      }
+
+      if (method.startsWith('item/reasoning/')) {
+        const delta = params.delta ?? params.text ?? '';
+        if (typeof delta === 'string' && delta.length > 0) markProgress();
         return;
       }
 
       if (method === 'item/started') {
-        markProgress();
         const item = params.item || {};
         const itemType = String(item.type || '');
-        if (itemType === 'commandExecution') {
-          onCommandStarted?.(String(item.command || ''));
-        } else if (isSubagentItemType(itemType)) {
+        if (isSubagentItemType(itemType)) {
+          markProgress();
           const detail = item.tool || item.agentPath || item.kind || item.status || itemType;
           onSubagentEvent?.(itemType, String(detail));
+          return;
+        }
+        if (isForeignThread || isForeignTurn) return;
+        markProgress();
+        if (itemType === 'commandExecution') {
+          onCommandStarted?.(String(item.command || ''));
         }
         return;
       }
 
       if (method === 'item/completed') {
-        markProgress();
         const item = params.item || {};
         const itemType = String(item.type || '');
+        if (itemType === 'fileChange') {
+          markProgress();
+          emitFileChanges(item, params.threadId);
+          return;
+        }
+        if (isSubagentItemType(itemType)) {
+          markProgress();
+          const detail = item.tool || item.agentPath || item.kind || item.status || itemType;
+          onSubagentEvent?.(itemType, String(detail));
+          return;
+        }
+        if (isForeignThread || isForeignTurn) return;
+        markProgress();
         if (itemType === 'agentMessage') {
           const text = typeof item.text === 'string' ? item.text : messageDeltas.get(item.id) || '';
           if (typeof text === 'string' && text.length > 0) {
             if (item.phase === 'commentary') {
-              fallbackCommentary = text;
+              commentaryBuffer = text;
               onProgress?.(`[commentary] ${text.slice(0, 140).replace(/\s+/g, ' ')}`);
-            } else if (item.phase === 'final_answer' || !finalAnswerReceived) {
-              if (item.phase === 'final_answer') finalAnswerReceived = true;
+            } else if (item.phase === 'final_answer') {
+              explicitFinalAnswer = text;
               onAgentMessage?.(text);
+            } else {
+              unphasedCandidate = text;
+              if (!explicitFinalAnswer) onProgress?.(`[draft] ${text.slice(0, 140).replace(/\s+/g, ' ')}`);
             }
           }
         } else if (itemType === 'reasoning') {
           const text = extractReasoningText(item);
           if (text) onReasoning?.(text);
-        } else if (itemType === 'fileChange') {
-          if (item.status !== 'failed' && item.status !== 'declined') {
-            const changes = Array.isArray(item.changes) ? item.changes : [];
-            const paths = changes
-              .map((ch) => ch?.path || ch?.file_path || ch?.file)
-              .filter((p) => typeof p === 'string' && p.trim())
-              .map((p) => p.trim());
-            if (paths.length) {
-              if (params.threadId && activeThreadId && params.threadId !== activeThreadId) {
-                onWarning?.('subagent_file_change_detected');
-              }
-              onFileChange?.(paths);
-            }
-          }
         } else if (itemType === 'commandExecution') {
           const cmd = String(item.command || '');
           const exitCode = typeof item.exitCode === 'number' ? item.exitCode : null;
@@ -492,35 +584,47 @@ export function runAppServerTurn({
             loopBroken = true;
             interruptAndStop();
           }
-        } else if (isSubagentItemType(itemType)) {
-          const detail = item.tool || item.agentPath || item.kind || item.status || itemType;
-          onSubagentEvent?.(itemType, String(detail));
         }
         return;
       }
 
       if (method === 'error') {
+        if (isForeignThread) return;
         const errText = formatTurnError(params.error) || 'app-server error';
         if (params.willRetry || /Reconnecting\.\.\.|responseStreamDisconnected|stream disconnected|idle timeout waiting for websocket/i.test(errText)) {
           reconnectEvents += 1;
+          consecutiveReconnects += 1;
           lastReconnectError = errText.slice(0, 240);
+          onEventError?.(errText);
+          if (maxConsecutiveReconnects > 0 && consecutiveReconnects >= maxConsecutiveReconnects && !turnFinalized) {
+            reconnectLoopBroken = true;
+            onProgress?.(`[breaker] aborting after ${consecutiveReconnects} consecutive reconnect failures`);
+            interruptAndStop();
+          }
+          return;
         }
         onEventError?.(errText);
         return;
       }
 
       if (method === 'turn/completed') {
-        markProgress();
+        if (isForeignThread) return;
         const turn = params.turn || {};
         if (activeTurnId && turn.id && turn.id !== activeTurnId) return;
+        markProgress();
         const turnItems = Array.isArray(turn.items) ? turn.items : [];
-        const finalMsg =
-          [...turnItems].reverse().find((it) => it?.type === 'agentMessage' && it.phase === 'final_answer' && typeof it.text === 'string') ||
-          [...turnItems].reverse().find((it) => it?.type === 'agentMessage' && it.phase !== 'commentary' && typeof it.text === 'string');
+        for (const it of turnItems) {
+          if (it?.type === 'fileChange') emitFileChanges(it, params.threadId);
+        }
+        const finalFromItems =
+          [...turnItems].reverse().find((it) => it?.type === 'agentMessage' && it.phase === 'final_answer' && typeof it.text === 'string')?.text ||
+          [...turnItems].reverse().find((it) => it?.type === 'agentMessage' && it.phase !== 'commentary' && typeof it.text === 'string')?.text ||
+          '';
         if (turn.status === 'completed') {
-          if (!finalAnswerReceived) {
-            const resolvedText = finalMsg?.text || fallbackCommentary;
-            if (resolvedText) onAgentMessage?.(resolvedText);
+          const resolvedText = finalFromItems || explicitFinalAnswer || unphasedCandidate;
+          if (resolvedText && resolvedText !== explicitFinalAnswer) {
+            explicitFinalAnswer = resolvedText;
+            onAgentMessage?.(resolvedText);
           }
           turnCompleted = true;
           onProgress?.('[turn.completed] ok');
@@ -528,7 +632,7 @@ export function runAppServerTurn({
           const errText = formatTurnError(turn.error) || 'Turn failed';
           onTurnFailed?.(errText);
         } else if (turn.status === 'interrupted') {
-          if (!isUserCancelled?.() && !timedOut && !idleTimedOut && !loopBroken) {
+          if (!isUserCancelled?.() && !timedOut && !idleTimedOut && !loopBroken && !reconnectLoopBroken) {
             onTurnFailed?.(formatTurnError(turn.error) || 'Turn interrupted');
           }
         }
@@ -539,7 +643,6 @@ export function runAppServerTurn({
     const handleLine = (line) => {
       onRawLine?.(line);
       if (!line.startsWith('{')) {
-        markProgress();
         onProgress?.(`[raw] ${line.slice(0, 200)}`);
         return;
       }
@@ -551,7 +654,6 @@ export function runAppServerTurn({
       }
 
       if (msg.id !== undefined && msg.method === undefined) {
-        markProgress();
         const entry = pendingRpc.get(msg.id);
         if (!entry) return;
         if (entry.timer) clearTimeout(entry.timer);
@@ -575,7 +677,13 @@ export function runAppServerTurn({
       }
     };
 
-    const stdoutSplitter = buildLineSplitter(handleLine);
+    const stdoutSplitter = buildLineSplitter(handleLine, undefined, {
+      onOversizedLine: (bytes) => {
+        oversizedLinesDropped += 1;
+        onWarning?.('oversized_event_line_dropped');
+        onProgress?.(`[warn] dropped oversized app-server event line (${bytes} bytes)`);
+      },
+    });
 
     if (isUserCancelled?.()) {
       finish(null, null);
@@ -670,8 +778,13 @@ export function runAppServerTurn({
       if (threadRes?.thread?.path !== undefined) threadPath = threadRes.thread.path;
       reportSessionId?.(tid);
 
-      if (requests.threadParams?.sandbox === 'read-only' && effectiveSandbox && effectiveSandbox !== 'read-only') {
-        throw new Error(`Sandbox escalation blocked: requested read-only but server returned ${effectiveSandbox}`);
+      if (requests.threadParams?.sandbox === 'read-only') {
+        if (effectiveSandbox && effectiveSandbox !== 'read-only') {
+          throw new Error(`Sandbox escalation blocked: requested read-only but server returned ${effectiveSandbox}`);
+        }
+        if (!effectiveSandbox) {
+          onWarning?.('read_only_sandbox_unconfirmed');
+        }
       }
 
       if (requests.title) {

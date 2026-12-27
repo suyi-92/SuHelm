@@ -444,7 +444,10 @@ function formatNewFileUnifiedPatch(relFile, absPath, stat, maxBytes) {
   const mode = link ? '120000' : stat.mode & 0o111 ? '100755' : '100644';
   const header = `diff --git a/${relFile} b/${relFile}\nnew file mode ${mode}\n`;
   if (stat.size > Math.min(maxBytes, PATCH_LIMIT)) {
-    return `${header}# metadata-only: ${stat.size} bytes (truncated at size limit)\n`;
+    return {
+      text: `${header}# metadata-only: ${stat.size} bytes (truncated at size limit)\n`,
+      omittedOversized: true,
+    };
   }
 
   let buf;
@@ -465,22 +468,28 @@ function formatNewFileUnifiedPatch(relFile, absPath, stat, maxBytes) {
       fs.closeSync(fd);
     }
   }
-  if (buf.includes(0)) return `${header}Binary file ${relFile} (${buf.length} bytes)\n`;
-  if (!buf.length) return header;
+  if (buf.includes(0)) return { text: `${header}Binary file ${relFile} (${buf.length} bytes)\n`, omittedOversized: false };
+  if (!buf.length) return { text: header, omittedOversized: false };
   const text = buf.toString('utf8');
   const eol = text.endsWith('\n');
   const body = eol ? text.slice(0, -1) : text;
   let lines = 1;
   for (const byte of buf) if (byte === 10) lines++;
-  return header + `--- /dev/null\n+++ b/${relFile}\n@@ -0,0 +1,${lines - Number(eol)} @@\n` +
-    '+' + body.replaceAll('\n', '\n+') + '\n' + (eol ? '' : '\\ No newline at end of file\n');
+  return {
+    text: header + `--- /dev/null\n+++ b/${relFile}\n@@ -0,0 +1,${lines - Number(eol)} @@\n` +
+      '+' + body.replaceAll('\n', '\n+') + '\n' + (eol ? '' : '\\ No newline at end of file\n'),
+    omittedOversized: false,
+  };
 }
 
-export async function collectTurnPatch(root, baselineRef, changedFiles, beforeUntracked = {}, maxBytes = PATCH_LIMIT) {
-  if (!root || !changedFiles.length) return '';
+export async function collectTurnPatchDetailed(root, baselineRef, changedFiles, beforeUntracked = {}, maxBytes = PATCH_LIMIT) {
+  if (!root || !changedFiles.length) {
+    return { patch: '', truncated: false, omittedSensitive: 0, omittedOversized: 0 };
+  }
   const parts = [];
   let remaining = maxBytes;
   let truncated = false;
+  let omittedOversized = 0;
   const append = (value) => {
     const buf = Buffer.isBuffer(value) ? value : Buffer.from(value);
     if (buf.length > remaining) truncated = true;
@@ -488,9 +497,19 @@ export async function collectTurnPatch(root, baselineRef, changedFiles, beforeUn
     remaining -= Math.min(remaining, buf.length);
   };
   const files = changedFiles.filter((f) => !SENSITIVE_NAME.test(path.basename(f)));
+  const omittedSensitive = changedFiles.length - files.length;
+  const safeFiles = [];
+  for (const f of files) {
+    if (f.length > 24_000) {
+      omittedOversized += 1;
+      append(`# omitted oversized pathspec (${f.length} chars)\n`);
+    } else {
+      safeFiles.push(f);
+    }
+  }
   const trackedSet = new Set();
-  if (baselineRef && files.length) {
-    for (const chunk of chunkPathspecs(files)) {
+  if (baselineRef && safeFiles.length) {
+    for (const chunk of chunkPathspecs(safeFiles)) {
       const tree = await runGit(root, ['ls-tree', '-r', '--name-only', '-z', baselineRef, '--', ...chunk]);
       if (!tree.ok) throw new Error(tree.error);
       for (const f of tree.stdout.split('\0')) {
@@ -519,7 +538,7 @@ export async function collectTurnPatch(root, baselineRef, changedFiles, beforeUn
     }
   }
 
-  for (const file of files) {
+  for (const file of safeFiles) {
     if (truncated) break;
     if (trackedSet.has(file)) continue;
     const abs = path.join(root, file);
@@ -527,16 +546,32 @@ export async function collectTurnPatch(root, baselineRef, changedFiles, beforeUn
     if (Object.hasOwn(beforeUntracked, file)) {
       append(`# ${stat ? 'modified' : 'removed'} pre-existing untracked file: ${file}\n`);
     } else if (stat?.isFile() || stat?.isSymbolicLink()) {
-      append(formatNewFileUnifiedPatch(file, abs, stat, remaining));
+      const formatted = formatNewFileUnifiedPatch(file, abs, stat, remaining);
+      if (formatted.omittedOversized) omittedOversized += 1;
+      append(formatted.text);
     } else if (stat?.isDirectory()) {
       append(`# directory boundary: ${file}\n`);
     }
   }
 
   const buf = Buffer.concat(parts);
-  if (!truncated) return buf.toString('utf8');
-  const marker = '\n...(turn.patch truncated at size limit)\n'.slice(0, maxBytes);
-  return new StringDecoder('utf8').write(buf.subarray(0, maxBytes - marker.length)) + marker;
+  const patch = !truncated
+    ? buf.toString('utf8')
+    : (() => {
+        const marker = '\n...(turn.patch truncated at size limit)\n'.slice(0, maxBytes);
+        return new StringDecoder('utf8').write(buf.subarray(0, maxBytes - marker.length)) + marker;
+      })();
+  return {
+    patch,
+    truncated: truncated || omittedOversized > 0,
+    omittedSensitive,
+    omittedOversized,
+  };
+}
+
+export async function collectTurnPatch(root, baselineRef, changedFiles, beforeUntracked = {}, maxBytes = PATCH_LIMIT) {
+  const res = await collectTurnPatchDetailed(root, baselineRef, changedFiles, beforeUntracked, maxBytes);
+  return res.patch;
 }
 
 async function changedPaths(before, after, errors) {
@@ -665,14 +700,37 @@ export async function auditTurnChanges({
   if (!before.isGitRepo) {
     audit.status = 'unsupported';
     audit.coverage = 'non_git_event_only';
-    const rels = audit.touched_files_from_events.map((p) => path.relative(cwd, path.resolve(cwd, p)));
-    const rawOutside = rels.filter((p) => !normalizePosixRel(p)).map((p) => path.resolve(cwd, p));
+    const canonCwd = safeRealpath(cwd);
+    const rawOutside = [];
+    const insideRels = [];
+    const resolveErrors = [];
+    for (const raw of audit.touched_files_from_events) {
+      if (!raw) continue;
+      let abs;
+      try {
+        abs = resolveExistingPath(path.resolve(cwd, raw));
+      } catch (err) {
+        resolveErrors.push(`path resolve (${raw}): ${err.message}`);
+        abs = path.resolve(cwd, raw);
+      }
+      const rel = path.relative(canonCwd, abs);
+      const norm = normalizePosixRel(rel);
+      if (!norm) rawOutside.push(abs);
+      else insideRels.push(norm);
+    }
     const split = splitAllowedOutsidePaths(rawOutside, allowedOutsideDirs);
     audit.outside_repo_edits = split.disallowed;
     audit.allowed_outside_edits = split.allowed;
-    const allowedOutsideSet = new Set(split.allowed.map((p) => safeRealpath(p)));
-    const scopedRels = rels.filter((p) => !allowedOutsideSet.has(safeRealpath(path.resolve(cwd, p))));
-    audit.unexpected_changed_files = findUnexpectedChangedFiles(scopedRels, allowedPaths, cwd, cwd);
+    audit.unexpected_changed_files = findUnexpectedChangedFiles(
+      [...insideRels, ...split.disallowed],
+      allowedPaths,
+      canonCwd,
+      canonCwd,
+    );
+    if (resolveErrors.length) {
+      audit.status = 'incomplete';
+      audit.error = resolveErrors.join('\n');
+    }
     return audit;
   }
 
@@ -714,24 +772,74 @@ export async function auditTurnChanges({
 
   if (!before.readOnly && !lightweight && files.length) {
     if (before.baseline) {
-      const statChunks = [];
-      for (const chunk of chunkPathspecs(files)) {
+      const statFiles = files.filter((f) => f.length <= 24_000);
+      const chunks = chunkPathspecs(statFiles);
+      if (chunks.length === 1) {
         const stat = await runGit(root, [
           'diff', '--stat', '--no-ext-diff', '--no-textconv', before.baseline, '--',
-          ...chunk,
+          ...chunks[0],
         ]);
-        if (stat.ok) {
-          if (stat.stdout.trim()) statChunks.push(stat.stdout.trim());
-        } else {
-          auxErrors.push(stat.error);
-          break;
+        if (stat.ok) audit.diff_stat = stat.stdout.trim();
+        else auxErrors.push(stat.error);
+      } else if (chunks.length > 1) {
+        let totalFiles = 0;
+        let totalAdd = 0;
+        let totalDel = 0;
+        const lines = [];
+        for (const chunk of chunks) {
+          const ns = await runGit(root, [
+            'diff', '--numstat', '-z', '--no-ext-diff', '--no-textconv', before.baseline, '--',
+            ...chunk,
+          ]);
+          if (!ns.ok) {
+            auxErrors.push(ns.error);
+            break;
+          }
+          const tokens = ns.stdout.split('\0');
+          for (let i = 0; i < tokens.length; i++) {
+            const tok = tokens[i];
+            if (!tok) continue;
+            const m = tok.match(/^(\d+|-)\t(\d+|-)\t(.*)$/);
+            if (!m) continue;
+            const [, aRaw, dRaw, namePart] = m;
+            let display = namePart;
+            if (!display && i + 2 < tokens.length) {
+              const oldP = tokens[++i];
+              const newP = tokens[++i];
+              display = `${oldP} => ${newP}`;
+            }
+            totalFiles += 1;
+            if (aRaw === '-' || dRaw === '-') {
+              lines.push(` ${display} | Bin`);
+            } else {
+              const a = Number(aRaw);
+              const d = Number(dRaw);
+              totalAdd += a;
+              totalDel += d;
+              lines.push(` ${display} | ${a + d} (+${a}/-${d})`);
+            }
+          }
+        }
+        if (totalFiles > 0) {
+          const summaryParts = [
+            `${totalFiles} file${totalFiles === 1 ? '' : 's'} changed`,
+            ...(totalAdd > 0 ? [`${totalAdd} insertion${totalAdd === 1 ? '' : 's'}(+)`] : []),
+            ...(totalDel > 0 ? [`${totalDel} deletion${totalDel === 1 ? '' : 's'}(-)`] : []),
+          ];
+          lines.push(` ${summaryParts.join(', ')}`);
+          audit.diff_stat = lines.join('\n');
         }
       }
-      audit.diff_stat = statChunks.join('\n');
+      if (statFiles.length < files.length) {
+        auxErrors.push(`diff --stat omitted ${files.length - statFiles.length} oversized path(s)`);
+      }
     }
     try {
-      audit.turn_patch = await collectTurnPatch(root, before.baseline, files, before.untracked);
-      audit.turn_patch_truncated = audit.turn_patch.includes('...(turn.patch truncated at size limit)');
+      const detailed = await collectTurnPatchDetailed(root, before.baseline, files, before.untracked);
+      audit.turn_patch = detailed.patch;
+      audit.turn_patch_truncated = detailed.truncated;
+      if (detailed.omittedOversized > 0) audit.turn_patch_omitted_oversized = detailed.omittedOversized;
+      if (detailed.omittedSensitive > 0) audit.turn_patch_omitted_sensitive = detailed.omittedSensitive;
     } catch (err) {
       auxErrors.push(`turn.patch: ${err.message}`);
       audit.turn_patch = `# turn.patch error: ${err.message}\n`;
